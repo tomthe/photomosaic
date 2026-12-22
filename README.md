@@ -27,9 +27,10 @@ automatically, other places by a tap.
 2. **Layout** (`layout*.cpp`): *Adaptive* matches every rectangle on a fine grid against a sample of the library, then
    dynamic programming finds the best way to cut the picture up, into exactly the wanted number of tiles if there are
    few, otherwise with a price per tile that is tuned to come close. Grid, polygons following the outlines, and an
-   overlapping collage are the alternatives. Up to 40 tiles, where much depends on the borders, 3 to 12 layouts are
-   planned; one search serves them all, and the one that turns out best is kept. Faces (`Faces.kt`) are what Android's
-   own detector finds again and again in ten versions of the picture.
+   overlapping collage are the alternatives. Polygons and collages are planned on a copy of the picture without
+   texture, so that borders follow the outlines of things and not blades of grass. Up to 40 tiles, where much depends
+   on the borders, 3 to 12 layouts are planned; one search serves them all, and the one that turns out best is kept.
+   Faces (`Faces.kt`) are what Android's own detector finds again and again in ten versions of the picture.
 3. **Search** (`engine.cpp`, `placements.cpp`, `descriptor.cpp`): every photo is tried in many crops and mirrored. A
    crop is described by its mean colour, its brightness slope and 64 bytes of low DCT frequencies, which hold the
    position of light/dark transitions. All crops of a photo share the row transforms. Eight crops at a time are

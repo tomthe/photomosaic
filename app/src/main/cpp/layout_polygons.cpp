@@ -23,7 +23,67 @@ static void blur(std::vector<float>& v, int w, int h, int r) {
     }
 }
 
-Field::Field(const Context& ctx, int pixels) {
+// Blurs with a standard deviation of about s pixels.
+static void soften(std::vector<float>& v, int w, int h, float s) {
+    blur(v, w, h, std::max(1, (int)std::lrint((std::sqrt(1 + 6 * s * s) - 1) / 2)));
+}
+
+// Smooths texture away and stops at outlines, that is at edges that also show on a larger scale. This is the
+// fast global smoother by Min et al. (2014). Larger areas get more contrast to their surroundings.
+// What counts as texture is a matter of scale: the more tiles there are, the finer the details they can show.
+static void simplify(std::vector<float> (&c)[3], int w, int h, int tiles) {
+    const size_t n = c[0].size();
+    const float unit = std::sqrt((float)n / std::max(100, tiles)) / 24;
+    std::vector<float> stop(n), v, slope(n);
+    for (float s : {1.f, 2.f, 4.f}) {
+        std::fill(slope.begin(), slope.end(), 0.f);
+        for (auto& q : c) {
+            v = q;
+            soften(v, w, h, s * unit);
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++) {
+                    float a = v[y * w + std::min(w - 1, x + 1)] - v[y * w + std::max(0, x - 1)];
+                    float b = v[std::min(h - 1, y + 1) * w + x] - v[std::max(0, y - 1) * w + x];
+                    slope[y * w + x] += a * a + b * b;
+                }
+        }
+        for (size_t i = 0; i < n; i++) stop[i] += s * std::sqrt(slope[i]);
+    }
+    v = stop;
+    auto rank = [&](double share) {
+        auto i = v.begin() + (size_t)(share * (n - 1));
+        std::nth_element(v.begin(), i, v.end());
+        return *i;
+    };
+    const float lo = rank(.5), hi = rank(.985);
+    // How freely colours flow through a pixel.
+    for (float& e : stop) e = std::exp(-9 * std::clamp((e - lo) / (hi - lo + 1e-6f), 0.f, 1.f));
+
+    std::vector<float> ahead(std::max(w, h));
+    auto flow = [&](size_t from, size_t step, int len, float amount) {
+        float link = 0;
+        for (int i = 0; i < len; i++) {
+            const size_t p = from + i * step;
+            const float next = i + 1 < len ? amount * std::min(stop[p], stop[p + step]) : 0;
+            const float m = 1 / (1 + link + next - (i ? link * ahead[i - 1] : 0));
+            for (auto& q : c) q[p] = (q[p] + (i ? link * q[p - step] : 0)) * m;
+            ahead[i] = next * m;
+            link = next;
+        }
+        for (int i = len - 2; i >= 0; i--)
+            for (auto& q : c) q[from + i * step] += ahead[i] * q[from + (i + 1) * step];
+    };
+    for (float amount : {29.f, 7.f, 2.f}) {
+        for (int y = 0; y < h; y++) flow((size_t)y * w, 1, w, amount * unit * unit);
+        for (int x = 0; x < w; x++) flow(x, w, h, amount * unit * unit);
+    }
+
+    v = c[0];
+    soften(v, w, h, 10 * unit);
+    for (size_t i = 0; i < n; i++) c[0][i] += .45f * (c[0][i] - v[i]);
+}
+
+Field::Field(const Context& ctx, int pixels, float contrast) {
     const float W = ctx.target.w, H = ctx.target.h;
     k = std::max(std::sqrt(W * H / pixels), std::max(W, H) / 2000);
     cw = W / k; ch = H / k;
@@ -33,7 +93,7 @@ Field::Field(const Context& ctx, int pixels) {
     for (int p = 0; p < 3; p++) {
         const Image::Plane& P = planes[p];
         c[p].resize(n);
-        const float fx = P.w / cw, fy = P.h / ch, scale = p ? 1.4f : 1.f;
+        const float fx = P.w / cw, fy = P.h / ch, scale = p ? 1.4f * contrast : contrast;
         for (int y = 0; y < h; y++) {
             int y0 = std::min(P.h - 1, (int)(y * fy)), y1 = std::clamp((int)((y + 1) * fy), y0 + 1, P.h);
             for (int x = 0; x < w; x++) {
@@ -43,6 +103,8 @@ Field::Field(const Context& ctx, int pixels) {
             }
         }
     }
+
+    simplify(c, w, h, ctx.s.tiles);
 
     // Tiles get smaller where there is detail and where the user asked for it.
     std::vector<float> detail(n);
@@ -464,7 +526,7 @@ static std::vector<Tile> polygons(const Context& c, const Field& f, int variant,
 }
 
 Layouts layoutPolygons(const Context& c, int n) {
-    const Field f(c, std::clamp(c.s.tiles * 400, 30000, 110000));
+    const Field f(c, std::clamp(c.s.tiles * 400, 30000, 110000), 2);
     return planAtOnce(c, n, 0, [&](int variant, const Tick& tick) { return polygons(c, f, variant, tick); });
 }
 

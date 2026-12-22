@@ -41,13 +41,15 @@ Layouts planAtOnce(const Context& c, int n, float from, const std::function<std:
 // Whether a point of the tile, given as fractions -0.5 to 0.5 of its sides, ends up on the finished picture.
 bool tileVisible(const Tile& t, float u, float v, float targetW, float targetH);
 
-// Small version of the target used to plan irregular layouts. Coordinates are field pixels of k target pixels.
+// Small version of the target used to plan irregular layouts. It only shows the outlines of larger shapes, no
+// texture. Coordinates are field pixels of k target pixels.
 struct Field {
     int w, h;
     float cw, ch, k;             // exact canvas size; the last row and column may stick out
     std::vector<float> c[3];     // luma and weighted chroma, centred on 0
     std::vector<float> area;     // wanted tile area
-    Field(const Context& c, int pixels);
+    // The more contrast, the closer borders follow the outlines, and the less regular tiles become.
+    Field(const Context& c, int pixels, float contrast);
     int at(float x, float y) const {
         return std::clamp((int)y, 0, h - 1) * w + std::clamp((int)x, 0, w - 1);
     }

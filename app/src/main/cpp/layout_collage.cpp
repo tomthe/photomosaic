@@ -261,7 +261,7 @@ std::vector<Tile> collage(const Context& c, const Field& f, int variant, const T
 }  // namespace
 
 Layouts layoutCollage(const Context& c, int n) {
-    const Field f(c, std::clamp(c.s.tiles * 220, 8000, 66000));
+    const Field f(c, std::clamp(c.s.tiles * 220, 8000, 66000), 1);
     return planAtOnce(c, n, 0, [&](int variant, const Tick& tick) { return collage(c, f, variant, tick); });
 }
 
