@@ -76,21 +76,27 @@ bool PhotoStore::add(int64_t id, int64_t mtime, const uint32_t* argb, int w, int
 void PhotoStore::retain(const std::unordered_set<int64_t>& ids) {
     std::lock_guard<std::mutex> g(mu_);
     if (fd_ < 0) return;
+    std::vector<Snapshot::Photo> kept;
     uint64_t live = 0;
-    bool stale = false;
     for (auto& p : photos_) {
-        if (!ids.count(p.id)) { stale = true; continue; }
+        if (!ids.count(p.id)) continue;
+        kept.push_back(p);
         live += sizeof(Header) + (p.tw ? mipBytes(p.tw, p.th, LEVELS) : 0);
     }
-    if (!stale && live * 5 > size_ * 4) return;
+    if (live * 5 > size_ * 4) {
+        // Not worth rewriting the file: what is gone is only forgotten until it is loaded again.
+        if (kept.size() == photos_.size()) return;
+        photos_.swap(kept); byId_.clear(); current_.reset();
+        for (size_t i = 0; i < photos_.size(); i++) byId_[photos_[i].id] = (int)i;
+        return;
+    }
     std::string tmp = path_ + ".tmp";
     int out = open(tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (out < 0) return;
     uint64_t off = 0;
     bool good = true;
     std::vector<uint8_t> buf;
-    for (auto& p : photos_) {
-        if (!ids.count(p.id)) continue;
+    for (auto& p : kept) {
         buf.resize(sizeof(Header) + (p.tw ? mipBytes(p.tw, p.th, LEVELS) : 0));
         good = pread(fd_, buf.data(), buf.size(), (off_t)(p.offset - sizeof(Header))) == (ssize_t)buf.size() &&
                writeAll(out, buf.data(), buf.size(), off);

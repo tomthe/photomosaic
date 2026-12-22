@@ -3,10 +3,7 @@ package io.github.tomthe.photomosaic
 import android.app.Application
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.PointF
 import android.graphics.RectF
-import android.media.FaceDetector
 import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -103,7 +100,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val (b, faces) = withContext(Dispatchers.Default) {
             val k = TARGET_SIZE / maxOf(full.width, full.height)
             val b = if (k < 1) Bitmap.createScaledBitmap(full, (full.width * k).roundToInt().coerceAtLeast(1), (full.height * k).roundToInt().coerceAtLeast(1), true) else full
-            b to findFaces(b)
+            b to Faces.find(b)
         }
         target = b
         focus = faces
@@ -113,35 +110,46 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Matches again after every change of the settings for as long as the settings screen is open. */
     suspend fun keepPreview() {
-        val app = getApplication<App>()
-        combine(snapshotFlow { wish }, Library.index.map { it.running }) { w, indexing -> w to indexing }.distinctUntilChanged().collectLatest { (w, _) ->
+        val indexing = Library.index.map { it.running }.distinctUntilChanged()
+        combine(snapshotFlow { wish }, indexing) { w, i -> w to i }.collectLatest { (w, indexing) ->
+            if (previewOf == w) return@collectLatest
             previewOf = null
-            val target = w.target
-            if (target == null || w.photos.isEmpty()) return@collectLatest
-            previewing = true
-            try {
-                delay(120)  // while a slider is moving
-                val complete = withContext(Dispatchers.Default) {
-                    val complete = Library.outdated(app, w.photos).isEmpty()
-                    val began = System.nanoTime()
-                    val result = Engine.match(app, target, w.settings, w.focus, w.photos) { _, _ -> isActive }
-                    ensureActive()
-                    val millis = (System.nanoTime() - began) / 1_000_000
-                    val p = Preview(result!!, Renderer(app).sketch(result, SKETCH), Library.select(w.photos, w.settings).size, millis)
-                    withContext(Dispatchers.Main) { preview = p }
-                    complete
+            if (w.target == null || w.photos.isEmpty()) return@collectLatest
+            while (true) {
+                previewing = true
+                try {
+                    delay(120)  // while a slider is moving
+                    if (makePreview(w, w.target)) previewOf = w
+                } finally {
+                    previewing = false
                 }
-                previewNote = if (complete) null else "Made from the photos indexed so far"
-                if (complete) previewOf = w
-            } catch (e: CancellationException) {  // is an IllegalStateException, too
-                throw e
-            } catch (e: IllegalStateException) {
-                preview = null
-                previewNote = e.message
-            } finally {
-                previewing = false
+                if (previewOf != null || !indexing) break
+                delay(3_000)  // then there are more photos to choose from
             }
         }
+    }
+
+    /** Returns whether the whole library took part. */
+    private suspend fun makePreview(w: Wish, target: Bitmap): Boolean {
+        val app = getApplication<App>()
+        var complete = false
+        try {
+            preview = withContext(Dispatchers.Default) {
+                complete = Library.outdated(app, w.photos).isEmpty()
+                val began = System.nanoTime()
+                val result = Engine.match(app, target, w.settings, w.focus, w.photos) { _, _ -> isActive }
+                ensureActive()
+                val millis = (System.nanoTime() - began) / 1_000_000
+                Preview(result!!, Renderer(app).sketch(result, SKETCH), Library.select(w.photos, w.settings).size, millis)
+            }
+            previewNote = if (complete) null else "Made from the photos indexed so far"
+        } catch (e: CancellationException) {  // is an IllegalStateException, too
+            throw e
+        } catch (e: IllegalStateException) {
+            preview = null
+            previewNote = if (complete) e.message else "Waiting for the first photos to be indexed"
+        }
+        return complete
     }
 
     fun enqueue() {
@@ -181,21 +189,5 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
         /** Width of sketches. */
         const val SKETCH = 1000
-
-        fun findFaces(b: Bitmap): List<FocusSpot> = runCatching {
-            // The detector needs RGB_565 and an even width.
-            val k = minOf(1f, 800f / maxOf(b.width, b.height))
-            val w = (b.width * k / 2).toInt() * 2
-            val h = (b.height * k).toInt()
-            val small = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565)
-            Canvas(small).drawBitmap(b, null, RectF(0f, 0f, w.toFloat(), h.toFloat()), null)
-            val faces = arrayOfNulls<FaceDetector.Face>(8)
-            val n = FaceDetector(w, h, faces.size).findFaces(small, faces)
-            faces.take(n).filterNotNull().filter { it.confidence() > .45f }.map {
-                val m = PointF().also(it::getMidPoint)
-                val d = it.eyesDistance()
-                FocusSpot(m.x / w, (m.y + d * .4f) / w, d * 1.6f / w)
-            }
-        }.getOrDefault(emptyList())
     }
 }

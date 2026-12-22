@@ -180,7 +180,14 @@ fun ResultScreen(vm: MainViewModel, id: String) {
                     val r = result
                     if (selected >= 0 && r != null && full) Swaps(renderer, r, selected, { swap(selected, it) }) { selected = -1 }
                     if (!done) {
-                        Text(if (project.status == Status.FAILED) project.error ?: "Failed" else "Sketch. The full picture is being drawn.", style = MaterialTheme.typography.bodySmall)
+                        Text(
+                            when (project.status) {
+                                Status.FAILED -> project.error ?: "Failed"
+                                Status.QUEUED -> "Sketch. The full picture is waiting in the queue."
+                                else -> "Sketch. The full picture is being drawn."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                        )
                         if (project.status == Status.RUNNING) LinearProgressIndicator({ progress[id]?.fraction ?: 0f }, Modifier.fillMaxWidth().padding(vertical = 4.dp))
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {

@@ -122,7 +122,7 @@ private fun Settings(vm: MainViewModel, usable: Int, spot: Float, setSpot: (Floa
         Setting("Match contrast lines", percent(s.lines), s.lines, 0f..1f, "Left: accurate colours. Right: edges in the right place.") { vm.settings = s.copy(lines = it) }
         Setting("Recolour photos", if (s.recolor < .01f) "Off" else percent(s.recolor), s.recolor, 0f..1f, "Shifts brightness, contrast and tint towards the picture.") { vm.settings = s.copy(recolor = it) }
         Setting("Tilt", "up to ${s.maxTilt.roundToInt()}°", s.maxTilt, 0f..25f) { vm.settings = s.copy(maxTilt = it.roundToInt().toFloat()) }
-        Setting("Keep photos whole", percent(s.whole), s.whole, 0f..1f, "Left: photos are cut to fit better. Right: most of each photo stays visible.") { vm.settings = s.copy(whole = it) }
+        Setting("Keep photos whole", percent(s.whole), s.whole, 0f..1f, "Left: photos are cut to fit better. Right: more of each photo stays visible.") { vm.settings = s.copy(whole = it) }
         Setting("Uses per photo", if (s.maxUses == 1) "once" else "up to ${s.maxUses}×", s.maxUses.toFloat(), 1f..10f, "Repeats keep their distance. Near-identical shots count as one photo.") { vm.settings = s.copy(maxUses = it.roundToInt()) }
         Setting("Prefer photos with content", percent(s.lively), s.lively, 0f..1f, "Avoids plain skies and walls.") { vm.settings = s.copy(lively = it) }
         Row(verticalAlignment = Alignment.CenterVertically) {

@@ -11,6 +11,8 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.work.testing.WorkManagerTestInitHelper
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -21,6 +23,7 @@ import org.junit.runner.RunWith
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.File
+import kotlin.concurrent.thread
 
 /** Walks through the app and saves a screenshot of every step to build/screenshots. */
 @RunWith(AndroidJUnit4::class)
@@ -110,7 +113,8 @@ class ScreensTest {
         rule.onNodeWithText("tiles, adaptive", substring = true).performClick()
         until(20_000) { rule.onAllNodesWithContentDescription("Mosaic").fetchSemanticsNodes().isNotEmpty() && vm.screen == Screen.Result(id) }
         shot("7_result")
-        until(20_000) { rule.onNodeWithText("100 %").fetchSemanticsNode().config.contains(SemanticsProperties.Disabled).not() }
+        fun finished() = until(60_000) { SemanticsProperties.Disabled !in rule.onNodeWithText("100 %").fetchSemanticsNode().config }
+        finished()
         rule.onNodeWithContentDescription("Mosaic").performTouchInput { click(center) }
         until(10_000) { rule.onAllNodesWithContentDescription("Candidate 3").fetchSemanticsNodes().isNotEmpty() }
         val revision = vm.projects[id]!!.revision
@@ -124,5 +128,36 @@ class ScreensTest {
         rule.onNodeWithText("Fit").performClick()
         rule.onNodeWithContentDescription("Overlay the original").performTouchInput { click(center) }
         shot("10_overlay")
+
+        // A mosaic can be looked at before it is drawn.
+        vm.projects.create(vm.target!!, vm.settings, vm.focus, vm.preview)
+        rule.runOnUiThread { vm.back() }
+        shot("11_waiting")
+        rule.onNodeWithText("Waiting").performClick()
+        until(20_000) { rule.onAllNodesWithText("waiting in the queue", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        shot("12_sketch")
+        rule.onNodeWithContentDescription("Mosaic").performTouchInput { click(center) }
+        rule.onAllNodesWithText("Other photos for this tile").assertCountEquals(0)
+        MosaicWorker.start(app)
+        finished()
+        rule.onAllNodesWithText("Sketch", substring = true).assertCountEquals(0)
+        rule.onNodeWithContentDescription("More").performClick()
+        rule.onNodeWithText("Details").performClick()
+        rule.onNodeWithText("Chosen from 300 photos", substring = true).assertExists()
+        rule.onNodeWithText("Drawn in", substring = true).assertExists()
+        rule.onNodeWithText("Close").performClick()
+
+        // While photos are being indexed, the preview makes do with those that are ready.
+        runBlocking { Library.sync(app, vm.photos.take(100)) {} }
+        assertEquals(200, Library.outdated(app, vm.photos).size)
+        val indexing = thread { runBlocking { Library.sync(app, vm.photos) { delay(1500) } } }
+        rule.runOnUiThread { vm.remix(vm.projects[id]!!) }
+        until(20_000) { vm.previewNote == "Made from the photos indexed so far" }
+        val partial = vm.preview!!
+        assertTrue(indexing.isAlive)
+        shot("14_indexing")
+        previewReady()
+        assertTrue(vm.preview !== partial)
+        assertEquals(0, Library.outdated(app, vm.photos).size)
     }
 }

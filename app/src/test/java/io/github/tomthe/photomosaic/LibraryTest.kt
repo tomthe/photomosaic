@@ -34,8 +34,16 @@ class LibraryTest {
         Library.sync(app, photos) {}
         assertEquals(0, Library.outdated(app, photos).size)
         assertEquals(1, Library.outdated(app, listOf(photos[0].copy(modified = 5))).size)
+        val file = File(app.filesDir, "index.bin")
+        val size = file.length()
+        Library.sync(app, photos.drop(3)) {}
+        assertEquals(photos.take(3), Library.outdated(app, photos))
+        assertEquals("A few deleted photos are no reason to rewrite the index", size, file.length())
+        Library.sync(app, photos) {}
+        assertEquals(0, Library.outdated(app, photos).size)
         Library.sync(app, photos.take(10)) {}
         assertEquals(50, Library.outdated(app, photos).size)
+        assertTrue(file.length() < size / 4)
         assertEquals(20, Library.select(photos, MosaicSettings(albums = setOf(1))).size)
     }
 

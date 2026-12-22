@@ -58,6 +58,8 @@ class FakeGallery(private var files: List<File>) : ContentProvider() {
         fun install(count: Int) {
             val app = ApplicationProvider.getApplicationContext<Application>()
             shadowOf(app).grantPermissions(Manifest.permission.READ_MEDIA_IMAGES)
+            // Every test starts with an index of its own.
+            Engine::class.java.getDeclaredField("handle").apply { isAccessible = true }.setLong(null, 0)
             val dir = System.getProperty("photos.dir").orEmpty()
             val files = if (dir.isNotEmpty()) File(dir).listFiles()!!.sorted().take(count) else generate(app, count)
             // Robolectric's native graphics must be initialised by one thread before several use them.
