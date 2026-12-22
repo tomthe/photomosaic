@@ -1,7 +1,6 @@
 package io.github.tomthe.photomosaic
 
 import android.graphics.Bitmap
-import android.graphics.RectF
 import android.os.Looper
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.*
@@ -9,13 +8,8 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import androidx.work.testing.TestListenableWorkerBuilder
 import androidx.work.testing.WorkManagerTestInitHelper
-import io.github.tomthe.photomosaic.ui.centredCrop
-import io.github.tomthe.photomosaic.ui.dragCrop
-import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.ExternalResource
@@ -29,6 +23,8 @@ import java.io.File
 @RunWith(AndroidJUnit4::class)
 @Config(qualifiers = "w448dp-h998dp-xhdpi")
 class ScreensTest {
+    // Keep this the only test here: view models of a second one would get the application object of the first.
+
     private val app get() = ApplicationProvider.getApplicationContext<App>()
     private val rule = createAndroidComposeRule<MainActivity>()
 
@@ -92,8 +88,6 @@ class ScreensTest {
         until(20_000) { vm.projects.all.value.isNotEmpty() }
         val id = vm.projects.all.value.first().id
         until(60_000) {
-            // The test WorkManager may or may not have run the job already.
-            if (vm.projects[id]!!.status == Status.QUEUED) runBlocking { TestListenableWorkerBuilder<MosaicWorker>(app).build().doWork() }
             vm.projects[id]!!.status in listOf(Status.DONE, Status.FAILED)
         }
         assertEquals(vm.projects[id]!!.error, Status.DONE, vm.projects[id]!!.status)
@@ -115,21 +109,5 @@ class ScreensTest {
         rule.onNodeWithText("Fit").performClick()
         rule.onNodeWithContentDescription("Overlay the original").performTouchInput { click(center) }
         shot("10_overlay")
-    }
-
-    @Test
-    fun cropStaysInsideThePicture() {
-        val full = RectF(0f, 0f, 1f, 1f)
-        assertEquals(.5f, centredCrop(2f, 1f).width(), 1e-4f)
-        assertEquals(full, dragCrop(full, 0, 0, .3f, -.2f, null))
-        val r = java.util.Random(1)
-        for (ratio in listOf(null, .5f, 1f, 2f)) {
-            var c = if (ratio == null) full else centredCrop(1f, ratio)
-            repeat(2000) {
-                c = dragCrop(c, r.nextInt(3) - 1, r.nextInt(3) - 1, r.nextFloat() - .5f, r.nextFloat() - .5f, ratio)
-                assertTrue("$c", c.left >= -1e-3 && c.top >= -1e-3 && c.right <= 1.001f && c.bottom <= 1.001f && c.width() > .01f && c.height() > .01f)
-                if (ratio != null) assertEquals(ratio, c.width() / c.height(), .02f)
-            }
-        }
     }
 }

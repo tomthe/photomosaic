@@ -49,5 +49,32 @@ struct ScanMetric {
 // Each layout covers the whole target; an empty result means cancelled.
 std::vector<Tile> layoutGrid(const Context& c);
 std::vector<Tile> layoutAdaptive(const Context& c);
+std::vector<Tile> layoutPolygons(const Context& c);
+std::vector<Tile> layoutCollage(const Context& c);
+
+// Whether a point of the tile, given as fractions -0.5 to 0.5 of its sides, ends up on the finished picture.
+bool tileVisible(const Tile& t, float u, float v, float targetW, float targetH);
+
+// Small version of the target used to plan irregular layouts. Coordinates are field pixels of k target pixels.
+struct Field {
+    int w, h;
+    float cw, ch, k;             // exact canvas size; the last row and column may stick out
+    std::vector<float> c[3];     // luma and weighted chroma, centred on 0
+    std::vector<float> area;     // wanted tile area
+    Field(const Context& c, int pixels);
+    int at(float x, float y) const {
+        return std::clamp((int)y, 0, h - 1) * w + std::clamp((int)x, 0, w - 1);
+    }
+};
+
+// Partition of the canvas into convex cells, one per tile, that already keep to regions of similar colour.
+// Corners are shared: cells list indices into v, ordered so that the shoelace area is positive.
+struct Cells {
+    struct Corner { double x, y; int walls; };  // walls: 1 on a vertical, 2 on a horizontal canvas border
+    std::vector<Corner> v;
+    std::vector<std::vector<int>> cells;
+    std::vector<float> area;  // wanted
+};
+Cells planCells(const Field& f, int count);
 
 }  // namespace mosaic

@@ -12,19 +12,12 @@ constexpr int RESULT_KEEP = 24;   // alternatives reported per tile
 
 struct Hit { float d; int photo; Xform x; bool operator<(const Hit& o) const { return d < o.d; } };
 
-bool inside(const std::vector<Pt>& p, float x, float y) {
-    bool in = false;
-    for (size_t i = 0, j = p.size() - 1; i < p.size(); j = i++)
-        if ((p[i].y > y) != (p[j].y > y) && x < (p[j].x - p[i].x) * (y - p[i].y) / (p[j].y - p[i].y) + p[i].x) in = !in;
-    return in;
-}
-
 // Target side of the precise comparison, prepared once per tile.
 struct FineTarget {
     static constexpr int N = FINE, M = FINE / 2;
     float y[N * N], cb[M * M], cr[M * M], gx[N * N], gy[N * N];
-    float my[N * N], mc[M * M];  // masks, 0 or 1
-    float ny = 0, nc = 0, meanY = 0, meanB = 0, meanR = 0, edge = 0;
+    float my[N * N], mc[M * M], mg[N * N];  // masks for luma, chroma and gradients, 0 or 1
+    float ny = 0, nc = 0, ng = 0, meanY = 0, meanB = 0, meanR = 0, edge = 0;
     float aspect;
 
     FineTarget(const Context& c, const Tile& t) : aspect(t.w / t.h) {
@@ -33,10 +26,7 @@ struct FineTarget {
         auto mask = [&](int n, float* m, float& count) {
             for (int j = 0; j < n; j++)
                 for (int i = 0; i < n; i++) {
-                    float a = ((i + .5f) / n - .5f) * t.w, b = ((j + .5f) / n - .5f) * t.h;
-                    float x = t.cx + cs * a - sn * b, yy = t.cy + sn * a + cs * b;
-                    bool in = x >= 0 && yy >= 0 && x <= c.target.w && yy <= c.target.h &&
-                              (t.poly.empty() || inside(t.poly, x, yy));
+                    bool in = tileVisible(t, (i + .5f) / n - .5f, (j + .5f) / n - .5f, c.target.w, c.target.h);
                     m[j * n + i] = in; count += in;
                 }
             if (count < 4) { std::fill(m, m + n * n, 1.f); count = (float)n * n; }
@@ -46,8 +36,18 @@ struct FineTarget {
         for (int i = 0; i < M * M; i++) { meanB += mc[i] * cb[i]; meanR += mc[i] * cr[i]; }
         meanY /= ny; meanB /= nc; meanR /= nc;
         gradient(y, gx, gy);
-        for (int i = 0; i < N * N; i++) edge += my[i] * (gx[i] * gx[i] + gy[i] * gy[i]);
-        edge /= ny;
+        // The contrast along a tile's own outline is made by its neighbour, the photo need not show it.
+        std::copy(my, my + N * N, mg);
+        if (!t.poly.empty() || !t.mask.empty())
+            for (int j = 0; j < N; j++)
+                for (int i = 0; i < N; i++) {
+                    int k = j * N + i;
+                    if ((i && !my[k - 1]) || (i < N - 1 && !my[k + 1]) || (j && !my[k - N]) || (j < N - 1 && !my[k + N])) mg[k] = 0;
+                }
+        for (float g : mg) ng += g;
+        if (ng < 4) { std::copy(my, my + N * N, mg); ng = ny; }
+        for (int i = 0; i < N * N; i++) edge += mg[i] * (gx[i] * gx[i] + gy[i] * gy[i]);
+        edge /= ng;
     }
 
     static void gradient(const float* v, float* gx, float* gy) {
@@ -94,11 +94,11 @@ float judge(const FineTarget& t, const Image& im, const Xform& x, const Settings
     }
     FineTarget::gradient(y, gx, gy);
     for (int i = 0; i < N * N; i++) {
-        float a = gx[i] * rc.gain, b = gy[i] * rc.gain, k = t.my[i];
+        float a = gx[i] * rc.gain, b = gy[i] * rc.gain, k = t.mg[i];
         float da = a - t.gx[i], db = b - t.gy[i];
         gd += k * (da * da + db * db); dot += k * (a * t.gx[i] + b * t.gy[i]); pp += k * (a * a + b * b);
     }
-    colour /= t.ny; chroma /= t.nc; gd /= t.ny; dot /= t.ny; pp /= t.ny;
+    colour /= t.ny; chroma /= t.nc; gd /= t.ng; dot /= t.ng; pp /= t.ng;
     // Contrast-independent agreement of edge position and direction.
     float agree = dot / std::sqrt((pp + 1) * (t.edge + 1));
     float e = s.lines;
@@ -338,9 +338,20 @@ private:
     std::unordered_map<int, std::vector<int>> where_;
 };
 
+float visibleShare(const Context& c, const Tile& t) {
+    if (t.poly.empty() && t.mask.empty()) return 1;
+    constexpr int N = 16;
+    int n = 0;
+    for (int j = 0; j < N; j++)
+        for (int i = 0; i < N; i++) n += tileVisible(t, (i + .5f) / N - .5f, (j + .5f) / N - .5f, c.target.w, c.target.h);
+    return std::max(1, n) / (float)(N * N);
+}
+
 std::vector<Tile> makeLayout(const Context& c) {
     switch (c.s.style) {
         case STYLE_ADAPTIVE: return layoutAdaptive(c);
+        case STYLE_POLYGONS: return layoutPolygons(c);
+        case STYLE_COLLAGE: return layoutCollage(c);
         default: return layoutGrid(c);
     }
 }
@@ -366,15 +377,19 @@ Result generate(PhotoStore& store, const uint32_t* target, int w, int h, const S
     std::vector<int> group = groupDuplicates(c);
     std::vector<Tile> tiles = makeLayout(c);
     if (tiles.empty()) return cancelled();
+    // Collage tiles are tilted themselves, the photos lie straight in them.
+    Settings straight = s;
+    straight.maxTilt = 0;
+    Context mc{store, img.img, s.style == STYLE_COLLAGE ? straight : s, weights, photos, c.progress};
     std::vector<std::vector<Candidate>> cands;
-    if (!match(c, tiles, photos, group, "Searching the library", cands)) return cancelled();
+    if (!match(mc, tiles, photos, group, "Searching the library", cands)) return cancelled();
 
     std::unordered_set<int> groups;
     for (int p : photos) groups.insert(group[p]);
     int uses = std::max(s.maxUses, (int)((tiles.size() + groups.size() - 1) / groups.size()));
     float spacing = uses > 1 ? std::min(.55f * std::sqrt((float)w * h / uses), .3f * std::hypot((float)w, (float)h)) : 0;
     std::vector<float> weight;
-    for (auto& t : tiles) weight.push_back(t.w * t.h * importance(c, t.cx, t.cy));
+    for (auto& t : tiles) weight.push_back(t.w * t.h * visibleShare(c, t) * importance(c, t.cx, t.cy));
     Assigner a(tiles, cands, group, weight, uses, spacing);
     a.run();
 
@@ -387,7 +402,7 @@ Result generate(PhotoStore& store, const uint32_t* target, int w, int h, const S
         std::vector<Tile> sub;
         for (int t : open) sub.push_back(tiles[t]);
         std::vector<std::vector<Candidate>> extra;
-        if (!match(c, sub, free, group, "Filling remaining tiles", extra)) return cancelled();
+        if (!match(mc, sub, free, group, "Filling remaining tiles", extra)) return cancelled();
         for (size_t i = 0; i < open.size(); i++) {
             int t = open[i], best = -1, fallback = -1;
             for (auto& e : extra[i]) {

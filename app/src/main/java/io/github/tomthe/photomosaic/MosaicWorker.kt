@@ -17,6 +17,8 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** Brings the photo index up to date, then works through the queue. */
@@ -25,28 +27,32 @@ class MosaicWorker(context: Context, params: WorkerParameters) : CoroutineWorker
     private val projects = app.projects
     private var notified = 0L
 
-    override suspend fun doWork(): Result = withContext(Dispatchers.Default) {
-        if (!Library.hasFullAccess(app)) return@withContext Result.success()
+    override suspend fun doWork(): Result = withContext(Dispatchers.Default) { exclusive.withLock { work() } }
+
+    private suspend fun work(): Result {
+        // Only one worker runs at a time, so a job still marked as running was left behind by an earlier one.
+        projects.all.value.filter { it.status == Status.RUNNING }.forEach { p -> projects.update(p.id) { it.copy(status = Status.QUEUED) } }
+        if (!Library.hasFullAccess(app)) return Result.success()
         val photos = Library.query(app)
         if (projects.nextQueued() != null || Library.outdated(app, photos).size > 20) foreground("Preparing", -1f)
         try {
             Library.sync(app, photos) { foreground("Indexing photos", it) }
         } catch (e: SecurityException) {
             Log.w("Mosaic", "Photo access withdrawn", e)
-            return@withContext Result.success()  // the queue waits until access is back
+            return Result.success()  // the queue waits until access is back
         }
         while (true) {
             val p = projects.nextQueued() ?: break
             process(p, photos)
         }
-        Result.success()
+        return Result.success()
     }
 
     private suspend fun process(p: Project, photos: List<Photo>) {
         projects.update(p.id) { it.copy(status = Status.RUNNING, error = null) }
-        notified = 0
-        report(p, "Matching photos", 0f)
         try {
+            notified = 0
+            report(p, "Matching photos", 0f)
             val target = checkNotNull(BitmapFactory.decodeFile(projects.target(p.id).path)) { "The picture is missing" }
             val allowed = Library.select(photos, p.settings)
             check(allowed.isNotEmpty()) { "No photos match the chosen albums and age" }
@@ -96,7 +102,13 @@ class MosaicWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         if (now - notified < 700) return
         notified = now
         // Refused when started from the background; the work then simply runs without the notification.
-        try { setForeground(info(text, fraction)) } catch (e: IllegalStateException) { Log.w("Mosaic", "No foreground service", e) }
+        try {
+            setForeground(info(text, fraction))
+        } catch (e: CancellationException) {  // is an IllegalStateException, too
+            throw e
+        } catch (e: IllegalStateException) {
+            Log.w("Mosaic", "No foreground service", e)
+        }
     }
 
     override suspend fun getForegroundInfo() = info("Working", -1f)
@@ -113,6 +125,7 @@ class MosaicWorker(context: Context, params: WorkerParameters) : CoroutineWorker
 
     companion object {
         private const val CHANNEL = "queue"
+        private val exclusive = Mutex()
 
         fun start(context: Context) {
             // Appending instead of keeping: a job added while the worker is finishing must not be missed.

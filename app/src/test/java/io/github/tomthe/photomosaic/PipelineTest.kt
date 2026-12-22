@@ -61,9 +61,14 @@ class PipelineTest {
     }
 
     @Test
-    fun swappingATileOnlyChangesItsSurroundings() = runBlocking {
+    fun swappingATileOnlyChangesItsSurroundings() = swap(Style.ADAPTIVE)
+
+    @Test
+    fun swappingACollagePhotoKeepsTheOnesOnTop() = swap(Style.COLLAGE)
+
+    private fun swap(style: Style) = runBlocking {
         FakeGallery.install(200)
-        val p = app.projects.create(FakeGallery.target(), MosaicSettings(tiles = 40), emptyList())
+        val p = app.projects.create(FakeGallery.target(), MosaicSettings(tiles = 40, style = style), emptyList())
         work()
         val r = app.projects.result(p.id)!!
         val renderer = Renderer(app)
@@ -78,14 +83,17 @@ class PipelineTest {
         renderer.draw(swapped, full)
         val a = Library.pixels(before); val b = Library.pixels(patched); val c = Library.pixels(full)
         val grown = RectF(region).apply { inset(-1f, -1f) }
-        var changed = 0; var wrong = 0
+        var changed = 0; var wrong = 0; var worst = 0
         for (i in a.indices) {
             if (a[i] != b[i]) { changed++; assertTrue(grown.contains((i % before.width).toFloat(), (i / before.width).toFloat())) }
-            if ((0..16 step 8).any { abs((b[i] shr it and 255) - (c[i] shr it and 255)) > 3 }) wrong++
+            val off = (0..16 step 8).maxOf { abs((b[i] shr it and 255) - (c[i] shr it and 255)) }
+            worst = maxOf(worst, off)
+            if (off > 3) wrong++
         }
-        assertTrue(changed > 100)
-        assertTrue("$wrong pixels differ from a full redraw", wrong < 30)
-        assertEquals(17, r.tileAt(tile.cx, tile.cy))
+        assertTrue(changed > 1000)
+        // Edges cut off by the region are antialiased slightly differently.
+        assertTrue("$wrong pixels differ from a full redraw, by up to $worst", wrong < 150 && worst < 50)
+        if (style == Style.ADAPTIVE) assertEquals(17, r.tileAt(tile.cx, tile.cy))
     }
 
     @Test

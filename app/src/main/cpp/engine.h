@@ -45,6 +45,9 @@ struct Tile {
     float angle = 0;       // radians
     std::vector<Pt> poly;  // optional visible outline in target pixels; empty = the whole rectangle
     int z = 0;             // drawing order
+    // Optional MASK_N x MASK_N samples of the rectangle, 0 = hidden below other tiles. Only guides matching.
+    static constexpr int MASK_N = 24;
+    std::vector<uint8_t> mask{};
 };
 
 // Placement of a photo in a tile: photo = c + s * R(theta) * M * tile, where the tile is scaled to

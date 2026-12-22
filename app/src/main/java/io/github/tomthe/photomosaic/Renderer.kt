@@ -3,6 +3,7 @@ package io.github.tomthe.photomosaic
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapShader
+import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
@@ -43,7 +44,8 @@ class Renderer(private val load: (id: Long, size: Int) -> Bitmap?) {
             region?.let {
                 canvas.clipRect(Rect(floor(it.left).toInt(), floor(it.top).toInt(), ceil(it.right).toInt(), ceil(it.bottom).toInt()))
             }
-            val tiles = result.tiles.filter { region == null || RectF.intersects(bounds(it, w), region) }
+            val reach = 3 * SHADOW * w
+            val tiles = result.tiles.filter { region == null || RectF.intersects(bounds(it, w).apply { inset(-reach, -reach) }, region) }
             val parallel = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
             val pending = ArrayDeque<Pair<ResultTile, Deferred<Bitmap?>>>()
             var next = 0
@@ -70,6 +72,12 @@ class Renderer(private val load: (id: Long, size: Int) -> Bitmap?) {
 
     fun drawTile(canvas: Canvas, tile: ResultTile, p: Placement, photo: Bitmap?, w: Float) {
         val path = path(tile, w)
+        if (tile.a != 0f) {  // only collage photos are tilted themselves; the shadow makes them lie on top of each other
+            canvas.drawPath(path, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0x70000000
+                maskFilter = BlurMaskFilter((SHADOW * w).coerceAtLeast(.5f), BlurMaskFilter.Blur.NORMAL)
+            })
+        }
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
         // Tiles bleed into each other a little, otherwise antialiasing leaves hairline gaps.
         paint.style = Paint.Style.FILL_AND_STROKE
@@ -97,6 +105,9 @@ class Renderer(private val load: (id: Long, size: Int) -> Bitmap?) {
     }
 
     companion object {
+        /** Blur radius of collage shadows as a fraction of the mosaic width. */
+        private const val SHADOW = .003f
+
         fun path(tile: ResultTile, w: Float) = Path().apply {
             val o = tile.outline()
             for (i in o.indices step 2) if (i == 0) moveTo(o[0] * w, o[1] * w) else lineTo(o[i] * w, o[i + 1] * w)

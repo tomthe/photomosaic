@@ -29,10 +29,55 @@ float importance(const Context& c, float x, float y) {
     return 1 + 8 * best;
 }
 
+static bool inside(const std::vector<Pt>& p, float x, float y) {
+    bool in = false;
+    for (size_t i = 0, j = p.size() - 1; i < p.size(); j = i++)
+        if ((p[i].y > y) != (p[j].y > y) && x < (p[j].x - p[i].x) * (y - p[i].y) / (p[j].y - p[i].y) + p[i].x) in = !in;
+    return in;
+}
+
+bool tileVisible(const Tile& t, float u, float v, float targetW, float targetH) {
+    float cs = std::cos(t.angle), sn = std::sin(t.angle), a = u * t.w, b = v * t.h;
+    float x = t.cx + cs * a - sn * b, y = t.cy + sn * a + cs * b;
+    if (x < 0 || y < 0 || x > targetW || y > targetH) return false;
+    if (!t.mask.empty()) {
+        constexpr int N = Tile::MASK_N;
+        int i = std::clamp((int)((u + .5f) * N), 0, N - 1), j = std::clamp((int)((v + .5f) * N), 0, N - 1);
+        if (!t.mask[j * N + i]) return false;
+    }
+    return t.poly.empty() || inside(t.poly, x, y);
+}
+
+// Continues the visible samples smoothly into the hidden ones, so that what is hidden doesn't steer the scan.
+static void fillHidden(const Context& c, const Tile& t, int n, std::initializer_list<float*> planes) {
+    std::vector<uint8_t> vis(n * n);
+    int count = 0;
+    for (int j = 0; j < n; j++)
+        for (int i = 0; i < n; i++)
+            count += vis[j * n + i] = tileVisible(t, (i + .5f) / n - .5f, (j + .5f) / n - .5f, c.target.w, c.target.h);
+    if (!count || count == n * n) return;
+    for (float* p : planes) {
+        float mean = 0;
+        for (int i = 0; i < n * n; i++) mean += vis[i] * p[i];
+        mean /= count;
+        for (int i = 0; i < n * n; i++) if (!vis[i]) p[i] = mean;
+        for (int it = 0; it < 12; it++)
+            for (int j = 0; j < n; j++)
+                for (int i = 0; i < n; i++) {
+                    int k = j * n + i;
+                    if (!vis[k]) p[k] = (p[i ? k - 1 : k] + p[i < n - 1 ? k + 1 : k] + p[j ? k - n : k] + p[j < n - 1 ? k + n : k]) / 4;
+                }
+    }
+}
+
 Desc describeTile(const Context& c, const Tile& t, float* energy) {
     float y[DESC_N * DESC_N], cb[DESC_N * DESC_N / 4], cr[DESC_N * DESC_N / 4];
     float cs = std::cos(t.angle), sn = std::sin(t.angle);
     sampleGrid(c.target, t.cx, t.cy, cs * t.w, sn * t.w, -sn * t.h, cs * t.h, DESC_N, y, cb, cr);
+    if (!t.poly.empty() || !t.mask.empty()) {
+        fillHidden(c, t, DESC_N, {y});
+        fillHidden(c, t, DESC_N / 2, {cb, cr});
+    }
     Desc d;
     describe(y, cb, cr, c.weights, d, energy);
     return d;
