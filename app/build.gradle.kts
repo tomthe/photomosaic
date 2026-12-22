@@ -18,7 +18,8 @@ android {
         versionName = "1.0"
         // The engine uses the ARMv8.2 dot product instructions (every phone since about 2018).
         ndk { abiFilters += "arm64-v8a" }
-        externalNativeBuild { cmake { arguments += "-DANDROID_STL=c++_static" } }
+        // Naming the target makes the build fail instead of packing an app without the engine.
+        externalNativeBuild { cmake { arguments += "-DANDROID_STL=c++_static"; targets += "mosaic" } }
     }
     externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt"); version = "3.22.1" } }
 
