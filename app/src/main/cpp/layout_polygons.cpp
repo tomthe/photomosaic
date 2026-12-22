@@ -173,7 +173,7 @@ public:
         for (size_t i = 0; i < m.cells.size(); i++) energy_[i] = energy((int)i);
     }
 
-    bool run(const std::function<bool(float)>& tick) {
+    bool run(const Tick& tick) {
         const int sweeps = 26, split = 14;
         for (int i = 0; i < sweeps; i++) {
             if (i == split) bend();
@@ -349,7 +349,7 @@ private:
 
 }  // namespace
 
-Cells planCells(const Field& f, int count) {
+Cells planCells(const Field& f, int count, int variant) {
     const int n = std::max(1, count);
     std::vector<double> sat((size_t)(f.w + 1) * (f.h + 1));
     for (int y = 0; y < f.h; y++) {
@@ -361,7 +361,7 @@ Cells planCells(const Field& f, int count) {
     }
     std::vector<Site> s;
     seed(f, sat, 0, 0, f.cw, f.ch, n, s);
-    std::minstd_rand rnd(7);
+    std::minstd_rand rnd(7 + variant);
     auto jitter = [&](float amount) {
         for (auto& p : s) {
             float r = amount * std::sqrt(p.area);
@@ -370,7 +370,7 @@ Cells planCells(const Field& f, int count) {
         }
     };
     for (auto& p : s) p.area = f.area[f.at(p.x, p.y)];
-    jitter(.12f);
+    jitter(variant ? .5f : .12f);
     for (auto& p : s) {
         int i = f.at(p.x, p.y);
         p.area = f.area[i];
@@ -436,15 +436,12 @@ Cells planCells(const Field& f, int count) {
     return r;
 }
 
-std::vector<Tile> layoutPolygons(const Context& c) {
-    const char* stage = "Planning the layout";
-    if (!c.progress(stage, 0)) return {};
-    Field f(c, std::clamp(c.s.tiles * 400, 30000, 110000));
-    Cells m = planCells(f, c.s.tiles);
+static std::vector<Tile> polygons(const Context& c, const Field& f, int variant, const Tick& tick) {
+    Cells m = planCells(f, c.s.tiles, variant);
     if (m.cells.empty()) return layoutGrid(c);
-    if (!c.progress(stage, .3f)) return {};
+    if (!tick(.3f)) return {};
     Outliner o(f, m, c.s.variation);
-    if (!o.run([&](float p) { return c.progress(stage, .3f + .7f * p); })) return {};
+    if (!o.run([&](float p) { return tick(.3f + .7f * p); })) return {};
 
     std::vector<Tile> r;
     for (auto& cell : m.cells) {
@@ -464,6 +461,11 @@ std::vector<Tile> layoutPolygons(const Context& c) {
         r.push_back(std::move(t));
     }
     return r;
+}
+
+Layouts layoutPolygons(const Context& c, int n) {
+    const Field f(c, std::clamp(c.s.tiles * 400, 30000, 110000));
+    return planAtOnce(c, n, 0, [&](int variant, const Tick& tick) { return polygons(c, f, variant, tick); });
 }
 
 }  // namespace mosaic

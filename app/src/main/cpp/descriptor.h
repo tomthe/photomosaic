@@ -48,6 +48,7 @@ struct Raster {
 // only needs a short vertical pass.
 class Projector {
 public:
+    static constexpr int MAX_SIDE = 192;  // longest region, in pixels
     // Projects the pixel rows [y0, y1) of the columns [x0, x0 + w).
     void rows(const Raster& r, int x0, int w, int y0, int y1);
     // A region of h rows starting at y (absolute, inside the projected rows).

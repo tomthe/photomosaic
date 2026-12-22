@@ -4,7 +4,8 @@
 
 namespace mosaic {
 
-class Aligner {
+// N x N samples of luma, chroma has half as many in both directions.
+template <int N> class Aligner {
 public:
     Aligner(const Context& c, const Tile& t);
     // Fills in cost and recolouring for the candidate's placement, then improves the placement with at most
@@ -12,7 +13,7 @@ public:
     void refine(const Image& im, Candidate& c, int steps) const;
 
 private:
-    static constexpr int N = 16, M = N / 2;  // samples per side of luma and chroma
+    static constexpr int M = N / 2;
     struct alignas(32) Samples { float y[N * N], cb[M * M], cr[M * M], gx[N * N], gy[N * N]; };
 
     // One target channel under the visible part of the tile, split into mean, slope and the rest.

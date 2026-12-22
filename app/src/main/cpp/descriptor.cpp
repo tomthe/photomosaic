@@ -4,7 +4,7 @@ namespace mosaic {
 
 namespace {
 
-constexpr int MAX_LEN = 192;
+constexpr int MAX_LEN = Projector::MAX_SIDE;
 
 // cosines(n)[x] holds the 8 lowest DCT basis functions of length n at sample x, scaled so that squared
 // coefficients sum to the mean square of the samples.

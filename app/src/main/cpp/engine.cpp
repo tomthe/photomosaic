@@ -9,7 +9,10 @@ namespace {
 
 constexpr int RESULT_KEEP = 24;  // alternatives reported per tile
 constexpr int SCAN_KEEP = 80;    // photos per tile that survive the scan
-constexpr int ALIGN_STEPS = 5;
+constexpr int FINE_KEEP = 40;    // photos per tile that are aligned once more with a closer look
+constexpr int ALIGN_STEPS = 5, FINE_STEPS = 3;
+
+using Shortlists = std::vector<std::vector<Candidate>>;  // photos for each tile, the best ones first
 
 struct Hit {
     float d;
@@ -107,18 +110,25 @@ bool scan(const Context& c, const std::vector<Tile>& tiles, const std::vector<in
 }
 
 bool match(const Context& c, const std::vector<Tile>& tiles, const std::vector<int>& photos,
-           const std::vector<int>& group, const char* scanStage, std::vector<std::vector<Candidate>>& out) {
+           const std::vector<int>& group, const char* scanStage, Shortlists& out) {
     std::vector<std::vector<Hit>> hits;
     if (!scan(c, tiles, photos, scanStage, hits)) return false;
     out.assign(tiles.size(), {});
     return parallelFor((int)tiles.size(), 1, [&](int t, int, int) {
-        const Aligner aligner(c, tiles[t]);
+        auto better = [](const Candidate& a, const Candidate& b) { return a.cost < b.cost || (a.cost == b.cost && a.photo < b.photo); };
+        const Aligner<16> coarse(c, tiles[t]);
         std::vector<Candidate> all;
         for (auto& h : hits[t]) {
             all.push_back({h.photo, h.x, {}, 0});
-            aligner.refine(c.store.image(h.photo), all.back(), ALIGN_STEPS);
+            coarse.refine(c.store.image(h.photo), all.back(), ALIGN_STEPS);
         }
-        std::sort(all.begin(), all.end(), [](auto& a, auto& b) { return a.cost < b.cost || (a.cost == b.cost && a.photo < b.photo); });
+        std::sort(all.begin(), all.end(), better);
+        const Aligner<32> fine(c, tiles[t]);
+        const auto rest = all.begin() + std::min<size_t>(all.size(), FINE_KEEP);
+        for (auto a = all.begin(); a < rest; a++) fine.refine(c.store.image(a->photo), *a, FINE_STEPS);
+        std::sort(all.begin(), rest, better);
+        // A closer look finds more differences, so the costs of the rest don't compare. They stay behind.
+        for (auto a = rest; a < all.end(); a++) a->cost = std::max(a->cost, rest[-1].cost);
         std::unordered_set<int> seen;
         for (auto& a : all) if (seen.insert(group[a.photo]).second) out[t].push_back(a);
     }, [&](float f) { return c.progress("Aligning photos", f); });
@@ -176,10 +186,9 @@ std::vector<int> groupDuplicates(const Context& c) {
 // times and repeats keep their distance.
 class Assigner {
 public:
-    Assigner(const std::vector<Tile>& tiles, std::vector<std::vector<Candidate>>& cands, const std::vector<int>& group,
-             std::vector<float> weight,
-             int uses, float spacing)
-        : tiles_(tiles), cands_(cands), group_(group), weight_(std::move(weight)), uses_(uses), spacing_(spacing), pick_(tiles.size(), -1) {}
+    Assigner(const std::vector<Tile>& tiles, const Shortlists& cands, const std::vector<int>& group,
+             const std::vector<float>& weight, int uses, float spacing)
+        : tiles_(tiles), cands_(cands), group_(group), weight_(weight), uses_(uses), spacing_(spacing), pick_(tiles.size(), -1) {}
 
     void run() {
         std::vector<int> order(tiles_.size());
@@ -256,9 +265,9 @@ private:
     }
 
     const std::vector<Tile>& tiles_;
-    std::vector<std::vector<Candidate>>& cands_;
+    const Shortlists& cands_;
     const std::vector<int>& group_;
-    std::vector<float> weight_;
+    const std::vector<float>& weight_;
     int uses_;
     float spacing_;
     std::vector<int> pick_;
@@ -274,13 +283,72 @@ float visibleShare(const Context& c, const Tile& t) {
     return std::max(1, n) / (float)(N * N);
 }
 
-std::vector<Tile> makeLayout(const Context& c) {
+// The fewer tiles there are, the more depends on where their borders lie, and the less it costs to try several ways.
+Layouts makeLayouts(const Context& c) {
+    const int n = c.s.tiles > 40 ? 1 : std::min(12, 120 / std::max(1, c.s.tiles));
     switch (c.s.style) {
-        case STYLE_ADAPTIVE: return layoutAdaptive(c);
-        case STYLE_POLYGONS: return layoutPolygons(c);
-        case STYLE_COLLAGE: return layoutCollage(c);
-        default: return layoutGrid(c);
+        case STYLE_ADAPTIVE: return layoutAdaptive(c, n);
+        case STYLE_POLYGONS: return layoutPolygons(c, n);
+        case STYLE_COLLAGE: return layoutCollage(c, n);
+        default: return {layoutGrid(c)};
     }
+}
+
+// Distributes the photos over the tiles of a layout. Returns the mean cost, or a negative number if cancelled.
+double distribute(const Context& c, const std::vector<int>& group, const std::vector<Tile>& tiles, Shortlists& cands,
+                  std::vector<TileResult>& out) {
+    std::unordered_set<int> groups;
+    for (int p : c.photos) groups.insert(group[p]);
+    const int uses = std::max(c.s.maxUses, (int)((tiles.size() + groups.size() - 1) / groups.size()));
+    const float w = c.target.w, h = c.target.h;
+    const float spacing = uses > 1 ? std::min(.55f * std::sqrt(w * h / uses), .3f * std::hypot(w, h)) : 0;
+    std::vector<float> weight;
+    for (auto& t : tiles) weight.push_back(t.w * t.h * visibleShare(c, t) * importance(c, t.cx, t.cy));
+    Assigner a(tiles, cands, group, weight, uses, spacing);
+    a.run();
+
+    // Tiles whose whole shortlist is taken get a fresh search among photos that are still free.
+    std::vector<int> open;
+    for (size_t t = 0; t < tiles.size(); t++) if (a.pick((int)t) < 0) open.push_back((int)t);
+    if (!open.empty()) {
+        std::vector<int> free;
+        for (int p : c.photos) if (a.used(group[p]) < uses) free.push_back(p);
+        std::vector<Tile> sub;
+        for (int t : open) sub.push_back(tiles[t]);
+        Shortlists extra;
+        if (!match(c, sub, free, group, "Filling remaining tiles", extra)) return -1;
+        for (size_t i = 0; i < open.size(); i++) {
+            int t = open[i], best = -1, fallback = -1;
+            for (auto& e : extra[i]) {
+                cands[t].push_back(e);
+                int k = (int)cands[t].size() - 1, used = a.used(group[e.photo]);
+                if (best < 0 && used < uses) best = k;
+            }
+            if (best < 0) {  // still contested: take the least used photo
+                int least = 1 << 30;
+                for (size_t k = 0; k < cands[t].size(); k++) {
+                    int used = a.used(group[cands[t][k].photo]);
+                    if (used < least) { least = used; fallback = (int)k; }
+                }
+                best = fallback;
+            }
+            a.set(t, best);
+        }
+    }
+
+    double cost = 0, area = 0;
+    out.clear();
+    for (size_t t = 0; t < tiles.size(); t++) {
+        TileResult r;
+        r.tile = tiles[t];
+        const int k = a.pick((int)t);
+        r.cands.push_back(cands[t][k]);
+        for (size_t i = 0; i < cands[t].size() && r.cands.size() < RESULT_KEEP; i++)
+            if ((int)i != k) r.cands.push_back(cands[t][i]);
+        cost += weight[t] * r.cands[0].cost; area += weight[t];
+        out.push_back(std::move(r));
+    }
+    return cost / area;
 }
 
 }  // namespace
@@ -300,63 +368,28 @@ Result generate(const Snapshot& store, const uint32_t* target, int w, int h, con
               [&](const char* stage, float f) { return !progress || progress(stage, f); }};
     auto cancelled = [&] { r.tiles.clear(); r.error = "cancelled"; return r; };
 
-    std::vector<int> group = groupDuplicates(c);
-    std::vector<Tile> tiles = makeLayout(c);
-    if (tiles.empty()) return cancelled();
+    const std::vector<int> group = groupDuplicates(c);
+    const Layouts layouts = makeLayouts(c);
+    if (layouts.empty() || layouts[0].empty()) return cancelled();
     // Collage tiles are tilted themselves, the photos lie straight in them.
     Settings straight = s;
     straight.maxTilt = 0;
-    Context mc{store, img.img, s.style == STYLE_COLLAGE ? straight : s, coder, photos, c.progress};
-    std::vector<std::vector<Candidate>> cands;
+    const Context mc{store, img.img, s.style == STYLE_COLLAGE ? straight : s, coder, photos, c.progress};
+    // One pass over the library serves all layouts, then the one that turned out best is kept.
+    std::vector<Tile> tiles;
+    for (auto& l : layouts) tiles.insert(tiles.end(), l.begin(), l.end());
+    Shortlists cands;
     if (!match(mc, tiles, photos, group, "Searching the library", cands)) return cancelled();
-
-    std::unordered_set<int> groups;
-    for (int p : photos) groups.insert(group[p]);
-    int uses = std::max(s.maxUses, (int)((tiles.size() + groups.size() - 1) / groups.size()));
-    float spacing = uses > 1 ? std::min(.55f * std::sqrt((float)w * h / uses), .3f * std::hypot((float)w, (float)h)) : 0;
-    std::vector<float> weight;
-    for (auto& t : tiles) weight.push_back(t.w * t.h * visibleShare(c, t) * importance(c, t.cx, t.cy));
-    Assigner a(tiles, cands, group, weight, uses, spacing);
-    a.run();
-
-    // Tiles whose whole shortlist is taken get a fresh search among photos that are still free.
-    std::vector<int> open;
-    for (size_t t = 0; t < tiles.size(); t++) if (a.pick((int)t) < 0) open.push_back((int)t);
-    if (!open.empty()) {
-        std::vector<int> free;
-        for (int p : photos) if (a.used(group[p]) < uses) free.push_back(p);
-        std::vector<Tile> sub;
-        for (int t : open) sub.push_back(tiles[t]);
-        std::vector<std::vector<Candidate>> extra;
-        if (!match(mc, sub, free, group, "Filling remaining tiles", extra)) return cancelled();
-        for (size_t i = 0; i < open.size(); i++) {
-            int t = open[i], best = -1, fallback = -1;
-            for (auto& e : extra[i]) {
-                cands[t].push_back(e);
-                int k = (int)cands[t].size() - 1, used = a.used(group[e.photo]);
-                if (best < 0 && used < uses) best = k;
-            }
-            if (best < 0) {  // still contested: take the least used photo
-                int least = 1 << 30;
-                for (size_t k = 0; k < cands[t].size(); k++) {
-                    int used = a.used(group[cands[t][k].photo]);
-                    if (used < least) { least = used; fallback = (int)k; }
-                }
-                best = fallback;
-            }
-            if (best >= 0) a.set(t, best);
-        }
-    }
-
-    for (size_t t = 0; t < tiles.size(); t++) {
-        TileResult tr;
-        tr.tile = tiles[t];
-        int k = std::max(0, a.pick((int)t));
-        if (cands[t].empty()) { r.tiles.clear(); r.error = "No usable photos"; return r; }
-        tr.cands.push_back(cands[t][k]);
-        for (size_t i = 0; i < cands[t].size() && tr.cands.size() < RESULT_KEEP; i++)
-            if ((int)i != k) tr.cands.push_back(cands[t][i]);
-        r.tiles.push_back(std::move(tr));
+    for (auto& l : cands) if (l.empty()) { r.error = "No usable photos"; return r; }
+    double least = -1;
+    auto next = cands.begin();
+    for (auto& l : layouts) {
+        Shortlists own(next, next + l.size());
+        next += l.size();
+        std::vector<TileResult> result;
+        const double cost = distribute(mc, group, l, own, result);
+        if (cost < 0) return cancelled();
+        if (least < 0 || cost < least) { least = cost; r.tiles = std::move(result); }
     }
     std::stable_sort(r.tiles.begin(), r.tiles.end(), [](auto& x, auto& y) { return x.tile.z < y.tile.z; });
     return r;

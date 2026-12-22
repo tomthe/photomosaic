@@ -8,7 +8,7 @@ inline float at(int i, int n) { return (2 * i + 1.f) / n - 1; }
 
 // Smooths an n x n grid with weights 1 2 1 in both directions.
 void blur(float* v, int n) {
-    float line[18];
+    float line[34];  // for up to 32
     for (int j = 0; j < n; j++) {
         float* r = v + j * n;
         std::memcpy(line + 1, r, n * sizeof *r);
@@ -35,7 +35,7 @@ void gradient(const float* v, int n, float* gx, float* gy) {
 }
 }  // namespace
 
-template <int K> void Aligner::prepare(Visible<K>& v) {
+template <int N> template <int K> void Aligner<N>::prepare(Visible<K>& v) {
     double n = 0, u0 = 0, v0 = 0, uu = 0, uv = 0, vv = 0;
     for (int k = 0; k < K * K; k++) { n += v.mask[k]; u0 += v.mask[k] * at(k % K, K); v0 += v.mask[k] * at(k / K, K); }
     u0 /= n; v0 /= n;
@@ -55,7 +55,7 @@ template <int K> void Aligner::prepare(Visible<K>& v) {
     }
 }
 
-template <int K> void Aligner::prepare(const Visible<K>& v, const float* t, Channel<K>& c) {
+template <int N> template <int K> void Aligner<N>::prepare(const Visible<K>& v, const float* t, Channel<K>& c) {
     for (int k = 0; k < K * K; k++) c.mean += v.mask[k] * t[k];
     c.mean /= v.n;
     for (int k = 0; k < K * K; k++) {
@@ -67,8 +67,9 @@ template <int K> void Aligner::prepare(const Visible<K>& v, const float* t, Chan
 
 // Finds gain, shift and slope that bring a channel as close as allowed to the target. The remaining squared
 // error follows from a few sums over the samples.
-template <int K> Aligner::Fit Aligner::fit(const Visible<K>& v, const Channel<K>& t, const float* s, float range, float slope,
-                                           float gainLo, float gainHi, Recolor& rc, int channel) {
+template <int N> template <int K>
+typename Aligner<N>::Fit Aligner<N>::fit(const Visible<K>& v, const Channel<K>& t, const float* s, float range, float slope,
+                                         float gainLo, float gainHi, Recolor& rc, int channel) {
     v8f sum{}, sq{}, cross{}, a{}, b{};
     for (int k = 0; k < K * K; k += 8) {
         v8f x = load8(s + k) - 128.f, m = x * load8(v.mask + k);
@@ -91,7 +92,7 @@ template <int K> Aligner::Fit Aligner::fit(const Visible<K>& v, const Channel<K>
                      std::max(0.f, gain * gain * rest - 2 * gain * cov + t.rest)};
 }
 
-Aligner::Aligner(const Context& c, const Tile& t) : s_(c.s), aspect_(t.w / t.h) {
+template <int N> Aligner<N>::Aligner(const Context& c, const Tile& t) : s_(c.s), aspect_(t.w / t.h) {
     alignas(32) float y[N * N], cb[M * M], cr[M * M];
     float cs = std::cos(t.angle), sn = std::sin(t.angle);
     sampleGrid(c.target, t.cx, t.cy, cs * t.w, sn * t.w, -sn * t.h, cs * t.h, N, N, y, cb, cr);
@@ -124,7 +125,7 @@ Aligner::Aligner(const Context& c, const Tile& t) : s_(c.s), aspect_(t.w / t.h) 
     }
 }
 
-float Aligner::judge(const Image& im, const Xform& x, Recolor& rc, Samples& s) const {
+template <int N> float Aligner<N>::judge(const Image& im, const Xform& x, Recolor& rc, Samples& s) const {
     const float ra = std::sqrt(aspect_), w = x.s * ra, h = x.s / ra, c = std::cos(x.theta), q = std::sin(x.theta);
     const float m = x.mirror ? -1.f : 1.f;
     sampleGrid(im, x.cx, x.cy, m * c * w, m * q * w, -q * h, c * h, N, N, s.y, s.cb, s.cr);
@@ -146,7 +147,7 @@ float Aligner::judge(const Image& im, const Xform& x, Recolor& rc, Samples& s) c
            s_.colourWeight() * (y.error + CHROMA * chroma) + s_.lineWeight() * std::max(0.f, power - 2 * dot + edge_);
 }
 
-bool Aligner::step(const Image& im, const Xform& x, const Recolor& rc, const Samples& s, float (&d)[4]) const {
+template <int N> bool Aligner<N>::step(const Image& im, const Xform& x, const Recolor& rc, const Samples& s, float (&d)[4]) const {
     const float m = x.mirror ? -1.f : 1.f, c = std::cos(x.theta), q = std::sin(x.theta), ra = std::sqrt(aspect_);
     // How the sampled luma reacts to moving the photo along its own axes, scaling and turning it.
     const float ka = rc.gain * N / (2 * ra), kb = rc.gain * N * ra / 2, kz = rc.gain * N / 4;
@@ -211,7 +212,7 @@ bool Aligner::step(const Image& im, const Xform& x, const Recolor& rc, const Sam
     return std::fabs(d[0]) + std::fabs(d[1]) + std::fabs(d[2]) + std::fabs(d[3]) > .002f;
 }
 
-void Aligner::refine(const Image& im, Candidate& c, int steps) const {
+template <int N> void Aligner<N>::refine(const Image& im, Candidate& c, int steps) const {
     Samples buffer[2];
     int now = 0;
     clampPlacement(c.xf, im.w, im.h, aspect_, s_.zoom);
@@ -234,5 +235,8 @@ void Aligner::refine(const Image& im, Candidate& c, int steps) const {
         else { part = .35f; fresh = false; }
     }
 }
+
+template class Aligner<16>;
+template class Aligner<32>;
 
 }  // namespace mosaic

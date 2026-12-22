@@ -154,7 +154,8 @@ bool parallelFor(int n, int chunk, const std::function<void(int, int, int)>& fn,
         }
     };
     std::vector<std::thread> ts;
-    for (unsigned t = 1; t < workerCount(); t++) ts.emplace_back(work, (int)t);
+    const unsigned chunks = (n + chunk - 1) / chunk;
+    for (unsigned t = 1; t < std::min(chunks, workerCount()); t++) ts.emplace_back(work, (int)t);
     work(0);
     for (auto& t : ts) t.join();
     return !stop;

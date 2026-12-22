@@ -26,11 +26,17 @@ float importance(const Context& c, float x, float y);
 // Descriptor of the target under a tile.
 Desc describeTile(const Context& c, const Tile& t);
 
-// Each layout covers the whole target; an empty result means cancelled.
+// Each layout covers the whole target. The styles plan up to n different ones, none if cancelled.
+using Layouts = std::vector<std::vector<Tile>>;
 std::vector<Tile> layoutGrid(const Context& c);
-std::vector<Tile> layoutAdaptive(const Context& c);
-std::vector<Tile> layoutPolygons(const Context& c);
-std::vector<Tile> layoutCollage(const Context& c);
+Layouts layoutAdaptive(const Context& c, int n);
+Layouts layoutPolygons(const Context& c, int n);
+Layouts layoutCollage(const Context& c, int n);
+
+// Plans n layouts at once. Plan gets the number of the layout and a function to call with the fraction it has done.
+// When that returns false, the plan is no longer needed. From is the progress already made in this stage.
+using Tick = std::function<bool(float)>;
+Layouts planAtOnce(const Context& c, int n, float from, const std::function<std::vector<Tile>(int, const Tick&)>& plan);
 
 // Whether a point of the tile, given as fractions -0.5 to 0.5 of its sides, ends up on the finished picture.
 bool tileVisible(const Tile& t, float u, float v, float targetW, float targetH);
@@ -55,6 +61,7 @@ struct Cells {
     std::vector<std::vector<int>> cells;
     std::vector<float> area;  // wanted
 };
-Cells planCells(const Field& f, int count);
+// Different variants start from different positions.
+Cells planCells(const Field& f, int count, int variant);
 
 }  // namespace mosaic

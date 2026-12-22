@@ -1,7 +1,8 @@
 # Photomosaic
 
-Android app that rebuilds a picture from 30 to 300 of your own photos. Photos are chosen not only by colour: their
-contrast lines have to continue the lines of the picture. Everything runs on the phone, without internet access.
+Android app that rebuilds a picture from your own photos, from a handful of large ones up to 300. Photos are chosen
+not only by colour: their contrast lines have to continue the lines of the picture. Everything runs on the phone,
+without internet access.
 
 ## Install
 
@@ -24,18 +25,21 @@ automatically, other places by a tap.
    (about 23 KB). The preview that cameras embed in their files is used where it can be trusted, which is many times
    faster than decoding the photo.
 2. **Layout** (`layout*.cpp`): *Adaptive* matches every rectangle on a fine grid against a sample of the library, then
-   dynamic programming finds the best way to cut the picture up, with a price per tile that is tuned to reach the
-   wanted count. Grid, polygons following the outlines, and an overlapping collage are the alternatives. Faces
-   (`Faces.kt`) are what Android's own detector finds again and again in ten versions of the picture.
+   dynamic programming finds the best way to cut the picture up, into exactly the wanted number of tiles if there are
+   few, otherwise with a price per tile that is tuned to come close. Grid, polygons following the outlines, and an
+   overlapping collage are the alternatives. Up to 40 tiles, where much depends on the borders, 3 to 12 layouts are
+   planned; one search serves them all, and the one that turns out best is kept. Faces (`Faces.kt`) are what Android's
+   own detector finds again and again in ten versions of the picture.
 3. **Search** (`engine.cpp`, `placements.cpp`, `descriptor.cpp`): every photo is tried in many crops and mirrored. A
    crop is described by its mean colour, its brightness slope and 64 bytes of low DCT frequencies, which hold the
    position of light/dark transitions. All crops of a photo share the row transforms. Eight crops at a time are
    compared by colour, slope and contrast; only what is left needs the 64 bytes. Tilted crops are only tried for the
    80 photos per tile that fit best upright.
 4. **Alignment** (`align.cpp`): these photos are shifted, zoomed, tilted and recoloured by a few Gauss-Newton steps
-   until their edges line up. Recolouring may change brightness, contrast, tint, and all of them gradually across the
-   tile. Cutting away much of a photo costs something; how much is up to the setting "Keep photos whole". With its
-   default, 27 % of a photo were visible on average in our tests, with its maximum 48 %.
+   until their edges line up, first on 16 x 16 samples, then the best 40 on 32 x 32. Recolouring may change
+   brightness, contrast, tint, and all of them gradually across the tile. Cutting away much of a photo costs
+   something; how much is up to the setting "Keep photos whole". With its default about a quarter of a photo was
+   visible on average in our tests, with its maximum about 40 %.
 5. **Assignment**: photos are distributed over all tiles together, respecting the maximum number of uses.
 6. **Drawing** (`renderer.cpp`): from the index for sketches, from the original photos for the final picture.
 

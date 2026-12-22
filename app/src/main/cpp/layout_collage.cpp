@@ -25,7 +25,7 @@ public:
         }
     }
 
-    bool run(const std::function<bool(float)>& tick) {
+    bool run(const Tick& tick) {
         std::minstd_rand rnd(11);
         auto uniform = [&] { return (rnd() % 20001) / 10000.f - 1; };
         const int sweeps = std::min(120, 60 + 3600 / (int)cards_.size());
@@ -80,7 +80,9 @@ private:
     template <class F> void each(const Shape& a, const Shape& b, F fn) const {
         int x0 = std::max(0, (int)std::min(a.x - a.ex, b.x - b.ex)), x1 = std::min(f_.w - 1, (int)std::max(a.x + a.ex, b.x + b.ex));
         int y0 = std::max(0, (int)std::min(a.y - a.ey, b.y - b.ey)), y1 = std::min(f_.h - 1, (int)std::max(a.y + a.ey, b.y + b.ey));
-        for (int y = y0; y <= y1; y++) for (int x = x0; x <= x1; x++) fn((size_t)y * f_.w + x, x + .5f, y + .5f);
+        // The last column and row stick out of the canvas. What counts is the part that belongs to it.
+        for (int y = y0; y <= y1; y++)
+            for (int x = x0; x <= x1; x++) fn((size_t)y * f_.w + x, std::min(x + .5f, f_.cw), std::min(y + .5f, f_.ch));
     }
 
     void change(Sums& s, size_t p, int sign) const {
@@ -168,18 +170,13 @@ float lineAngle(const Field& f, float cx, float cy, float r, float& clarity) {
     return (float)(std::atan2(s4, c4) / 4);
 }
 
-}  // namespace
-
-std::vector<Tile> layoutCollage(const Context& c) {
-    const char* stage = "Planning the layout";
-    if (!c.progress(stage, 0)) return {};
-    const Field f(c, std::clamp(c.s.tiles * 220, 24000, 66000));
-    const Cells m = planCells(f, c.s.tiles);
+std::vector<Tile> collage(const Context& c, const Field& f, int variant, const Tick& tick) {
+    const Cells m = planCells(f, c.s.tiles, variant);
     if (m.cells.empty()) return layoutGrid(c);
-    if (!c.progress(stage, .3f)) return {};
+    if (!tick(.3f)) return {};
 
     const float maxTilt = c.s.maxTilt * (float)M_PI / 180;
-    std::minstd_rand rnd(5);
+    std::minstd_rand rnd(5 + variant);
     std::vector<Card> cards;
     for (size_t i = 0; i < m.cells.size(); i++) {
         double x = 0, y = 0;
@@ -232,7 +229,7 @@ std::vector<Tile> layoutCollage(const Context& c) {
     }
 
     Pile pile(f, cards, maxTilt);
-    if (!pile.run([&](float p) { return c.progress(stage, .3f + .7f * p); })) return {};
+    if (!pile.run([&](float p) { return tick(.3f + .7f * p); })) return {};
 
     std::vector<Tile> r;
     for (size_t i = 0; i < cards.size(); i++) {
@@ -259,6 +256,13 @@ std::vector<Tile> layoutCollage(const Context& c) {
         }
     }
     return r;
+}
+
+}  // namespace
+
+Layouts layoutCollage(const Context& c, int n) {
+    const Field f(c, std::clamp(c.s.tiles * 220, 8000, 66000));
+    return planAtOnce(c, n, 0, [&](int variant, const Tick& tick) { return collage(c, f, variant, tick); });
 }
 
 }  // namespace mosaic
