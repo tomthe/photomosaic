@@ -60,32 +60,40 @@ Coder::Coder(float colourWeight, float lineWeight, float slackC) {
         return std::sqrt((colourWeight + lineWeight * (slope(u) + slope(v))) * blurred(u) * blurred(v));
     };
     slope = luma(1, 0) * luma(1, 0);
-    for (int i = 0; i < AC; i++) weight[i] = scale * (o.plane[i] ? std::sqrt(CHROMA * colourWeight) : luma(o.u[i], o.v[i]));
+    std::fill_n(weight, 96, 0.f); std::fill_n(shown, 64, 0.f);
+    shown[1] = shown[8] = 1;
+    for (int i = 0; i < AC; i++) {
+        weight[o.from[i]] = scale * (o.plane[i] ? std::sqrt(CHROMA * colourWeight) : luma(o.u[i], o.v[i]));
+        if (!o.plane[i]) shown[o.from[i]] = 1;
+    }
     for (int i = 0; i < HALF; i++) {
         int k = i + HALF;
-        slack[i] = o.plane[k] && o.u[k] + o.v[k] == 1 ? (uint8_t)std::min(255.f, weight[k] * RAMP * slackC) : 0;
+        slack[i] = o.plane[k] && o.u[k] + o.v[k] == 1 ? (uint8_t)std::min(255.f, weight[o.from[k]] * RAMP * slackC) : 0;
     }
 }
 
 void Coder::encode(const v8f (&y)[8], const v4f (&cb)[4], const v4f (&cr)[4], Desc& d) const {
-    float c[96];
-    std::memcpy(c, y, 256); std::memcpy(c + 64, cb, 64); std::memcpy(c + 80, cr, 64);
-    const Order& o = order();
-    alignas(32) float raw[AC];
-    for (int i = 0; i < AC; i++) raw[i] = c[o.from[i]];
-    v8f energy{}, power{};
-    for (int i = 0; i < AC; i += 8) {
-        v8f r = load8(raw + i), v = r * load8(weight + i);
-        if (i < 40) energy += r * r;
-        // rounds to the nearest integer
-        v8i q = __builtin_convertvector(min8(max8(v, splat8(-127)), splat8(127)) + 128.5f, v8i) - 128;
-        v8b b = __builtin_convertvector(q, v8b);
-        std::memcpy(d.code.ac + i, &b, 8);
-        if (i < HALF) { v8f f = __builtin_convertvector(q, v8f); power += f * f; }
+    alignas(32) int8_t all[96];
+    auto quantise = [&](int at, v8f a, v8f b) {
+        auto round = [](v8f v) {
+            return (int64_t)__builtin_convertvector(__builtin_convertvector(min8(max8(v, splat8(-127)), splat8(127)) + 128.5f, v8i) - 128, v8b);
+        };
+        const int64_t both[2] = {round(a * load8(weight + at)), round(b * load8(weight + at + 8))};
+        std::memcpy(all + at, both, 16);
+    };
+    v8f energy{};
+    for (int v = 0; v < 8; v += 2) {
+        quantise(8 * v, y[v], y[v + 1]);
+        energy += y[v] * y[v] * load8(shown + 8 * v) + y[v + 1] * y[v + 1] * load8(shown + 8 * v + 8);
     }
-    d.y = c[0]; d.cb = c[64]; d.cr = c[80]; d.sx = c[1]; d.sy = c[8];
-    d.energy = sum8(energy) + d.sx * d.sx + d.sy * d.sy;
-    d.power = sum8(power);
+    v8f c[4];
+    std::memcpy(c, cb, 64); std::memcpy(c + 2, cr, 64);
+    quantise(64, c[0], c[1]); quantise(80, c[2], c[3]);
+    lookup64(all, order().from, d.code.ac);
+    static const Code zero{};
+    d.power = (float)distance32(d.code.ac, zero.ac);
+    d.energy = sum8(energy);
+    d.y = y[0][0]; d.cb = cb[0][0]; d.cr = cr[0][0]; d.sx = y[0][1]; d.sy = y[1][0];
 }
 
 Code Coder::mirrored(const Code& c) {
@@ -149,15 +157,23 @@ void Projector::rows(const Raster& r, int x0, int w, int y0, int y1) {
     }
 }
 
+// The even basis functions are symmetric, the odd ones antisymmetric, so rows can be taken in pairs.
+template <int N, class V> static void transform(const V* p, int n, V (&a)[N]) {
+    const v8f* t = cosines(n);
+    for (V& v : a) v = V{};
+    for (int i = 0; i < n / 2; i++) {
+        const V even = p[i] + p[n - 1 - i], odd = p[i] - p[n - 1 - i];
+        for (int v = 0; v < N; v += 2) { a[v] += even * t[i][v]; a[v + 1] += odd * t[i][v + 1]; }
+    }
+    if (n % 2) for (int v = 0; v < N; v += 2) a[v] += p[n / 2] * t[n / 2][v];
+}
+
 void Projector::describe(int y, int h, const Coder& c, Desc& d) const {
-    const v8f* p = &luma_[y - first_];
-    const v8f* t = cosines(h);
-    v8f a[8] = {};
-    for (int i = 0; i < h; i++) for (int v = 0; v < 8; v++) a[v] += p[i] * t[i][v];
-    const v4f *q = &cb_[(y - first_) / 2], *r = &cr_[(y - first_) / 2];
-    t = cosines(h / 2);
-    v4f b[4] = {}, e[4] = {};
-    for (int i = 0; i < h / 2; i++) for (int v = 0; v < 4; v++) { b[v] += q[i] * t[i][v]; e[v] += r[i] * t[i][v]; }
+    v8f a[8];
+    v4f b[4], e[4];
+    transform(&luma_[y - first_], h, a);
+    transform(&cb_[(y - first_) / 2], h / 2, b);
+    transform(&cr_[(y - first_) / 2], h / 2, e);
     c.encode(a, b, e, d);
 }
 

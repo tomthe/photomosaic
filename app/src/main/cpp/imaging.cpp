@@ -116,7 +116,7 @@ static void samplePlane(const Image::Plane& p, float x0, float y0, float dxi, fl
             const v8f c0 = __builtin_convertvector(c & 255, v8f), c1 = __builtin_convertvector(c >> 8, v8f);
             const v8f d0 = __builtin_convertvector(d & 255, v8f), d1 = __builtin_convertvector(d >> 8, v8f);
             const v8f upper = c0 + fx * (c1 - c0), v = upper + fy * (d0 + fx * (d1 - d0) - upper);
-            std::memcpy(out + i, &v, sizeof(float) * std::min(8, ni - i));
+            if (i + 8 <= ni) store8(out + i, v); else std::memcpy(out + i, &v, sizeof(float) * (ni - i));
         }
         out += ni;
     }

@@ -19,9 +19,9 @@ void clampPlacement(Xform& x, int w, int h, float aspect, float zoomMax) {
 }
 
 Shots::Block& Shots::next() {
-    if (n == (int)code.size()) {
+    if (n == (int)x.size()) {
         const size_t size = std::max(64, 2 * n);
-        blocks.resize(size / 8); code.resize(size); x.resize(size);
+        blocks.resize(size / 8); tails.resize(size); x.resize(size);
     }
     Block& b = blocks[n / 8];
     if (n % 8 == 0) std::fill_n(b.bias, 8, 1e30f);
@@ -32,7 +32,9 @@ void Shots::add(const Desc& d, const Xform& xf, float bias) {
     Block& b = next();
     const int i = n % 8;
     b.y[i] = d.y; b.cb[i] = d.cb; b.cr[i] = d.cr; b.sx[i] = d.sx; b.sy[i] = d.sy; b.norm[i] = std::sqrt(d.power); b.bias[i] = bias;
-    code[n] = d.code; x[n] = xf;
+    for (int g = 0; g < HALF; g += 4) std::memcpy(b.head + 8 * g + 4 * i, d.code.ac + g, 4);
+    std::memcpy(tails[n].ac, d.code.ac + HALF, HALF);
+    x[n] = xf;
     n++;
 }
 
@@ -41,7 +43,8 @@ void Shots::add(const Shots& from, int k) {
     const Block& o = from.blocks[k / 8];
     const int i = n % 8, j = k % 8;
     b.y[i] = o.y[j]; b.cb[i] = o.cb[j]; b.cr[i] = o.cr[j]; b.sx[i] = o.sx[j]; b.sy[i] = o.sy[j]; b.norm[i] = o.norm[j]; b.bias[i] = o.bias[j];
-    code[n] = from.code[k]; x[n] = from.x[k];
+    for (int g = 0; g < HALF; g += 4) std::memcpy(b.head + 8 * g + 4 * i, o.head + 8 * g + 4 * j, 4);
+    tails[n] = from.tails[k]; x[n] = from.x[k];
     n++;
 }
 

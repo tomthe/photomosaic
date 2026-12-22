@@ -14,10 +14,14 @@ inline float cutPenalty(float share, float whole) { return whole * 160 * -std::l
 
 // Crops of one photo with the same aspect ratio, laid out for vectorised comparison.
 struct Shots {
-    struct alignas(32) Block { float y[8], cb[8], cr[8], sx[8], sy[8], norm[8], bias[8]; };
+    struct alignas(32) Block {
+        float y[8], cb[8], cr[8], sx[8], sy[8], norm[8], bias[8];
+        int8_t head[8 * HALF];  // first halves of the codes, interleaved for distances32
+    };
+    struct alignas(32) Tail { int8_t ac[HALF]; };
     int n = 0;
     std::vector<Block> blocks;
-    std::vector<Code> code;
+    std::vector<Tail> tails;
     std::vector<Xform> x;
     void clear() { n = 0; }
     void add(const Desc& d, const Xform& xf, float bias);
@@ -65,8 +69,8 @@ struct Metric {
     Metric(const Settings& s, const Coder& c);
 
     // Calls found(index, mirrored, cost) for the shots of one block that cost at most limit, which the
-    // callback may lower.
-    template <class F> void block(const Query& q, const Shots& s, int b, const float& limit, const F& found) const {
+    // callback may lower. Inlined so that the constants are only loaded once per search.
+    template <class F> __attribute__((always_inline)) void block(const Query& q, const Shots& s, int b, const float& limit, const F& found) const {
         const Shots::Block& k = s.blocks[b];
         auto over = [](v8f d, float free) { d = max8(abs8(d) - free, v8f{}); return d * d; };
         const v8f base = load8(k.bias) + wY * over(load8(k.y) - q.y, rangeY) +
@@ -76,20 +80,16 @@ struct Metric {
         const v8f n = load8(k.norm), gap = max8(max8(q.norm - gainHi * n, gainLo * n - q.norm), v8f{}), near = perUnit * gap * gap;
         for (int side = 0; side <= (int)mirror; side++) {
             const Code& code = side ? q.mirrored : q.code;
-            v8f d = base + wS * over(load8(k.sx) - (side ? -q.sx : q.sx), slopeY), apart{};
+            v8f d = base + wS * over(load8(k.sx) - (side ? -q.sx : q.sx), slopeY);
             unsigned m = atMost(d + near, limit);
             if (!m) continue;
-            for (unsigned r = m; r; r &= r - 1) {
-                const int lane = __builtin_ctz(r);
-                apart[lane] = (float)distance32(code.ac, s.code[b * 8 + lane].ac);
-            }
             // The best contrast change follows from the distance and both lengths.
-            const v8f power = n * n, dot = .5f * (power + q.power - apart);
+            const v8f power = n * n, dot = .5f * (power + q.power - distances32(code.ac, k.head));
             const v8f gain = min8(max8(dot / (power + 1.f), splat8(gainLo)), splat8(gainHi));
             d += perUnit * max8(q.power + gain * (gain * power - 2.f * dot), v8f{});
             for (m &= atMost(d, limit); m; m &= m - 1) {
                 const int lane = __builtin_ctz(m), i = b * 8 + lane;
-                const float v = d[lane] + perUnit * (float)distance32(code.ac + HALF, s.code[i].ac + HALF, slack);
+                const float v = d[lane] + perUnit * (float)distance32(code.ac + HALF, s.tails[i].ac, slack);
                 if (v <= limit) found(i, side == 1, v);
             }
         }

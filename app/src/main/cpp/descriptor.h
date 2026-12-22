@@ -22,7 +22,8 @@ struct Desc {
 
 // Weighting and quantisation of the coefficients.
 struct Coder {
-    float weight[AC];
+    alignas(32) float weight[96];     // of 8 x 8 luma, 4 x 4 cb and 4 x 4 cr frequencies; 0 if not part of the code
+    alignas(32) float shown[64];      // 1 for the luma coefficients that count for the energy, else 0
     float slope;                      // squared weight of sx and sy
     alignas(32) uint8_t slack[HALF];  // differences in the second half that recolouring can bridge
     float perUnit;                    // squared code units to squared brightness levels

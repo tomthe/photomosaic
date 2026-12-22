@@ -52,7 +52,8 @@ android {
         unitTests.all {
             it.maxHeapSize = "2g"
             it.maxParallelForks = 3
-            // Host build of the engine, see tools/build.sh
+            // Host build of the engine, see tools/build.sh. As an input, so that a new engine is tested again.
+            it.inputs.files(rootProject.file("tools/build/libmosaic.so"))
             it.systemProperty("java.library.path", rootProject.file("tools/build").path)
             it.systemProperty("robolectric.graphicsMode", "NATIVE")
             it.systemProperty("photos.dir", System.getenv("MOSAIC_PHOTOS") ?: "")

@@ -225,7 +225,7 @@ std::vector<Tile> layoutAdaptive(const Context& c) {
     std::vector<int> xBase(gw + 2), yBase(gh + 2);
     for (int w = 1; w <= gw; w++) xBase[w + 1] = xBase[w] + gw - w + 1;
     for (int h = 1; h <= gh; h++) yBase[h + 1] = yBase[h] + gh - h + 1;
-    const size_t ny = yBase[gh + 1], total = (size_t)xBase[gw + 1] * ny;
+    const size_t ny = yBase[gh + 1] + 8, total = (size_t)xBase[gw + 1] * ny;  // some more for whole vectors
     auto at = [&](int x, int y, int w, int h) { return (size_t)(xBase[w] + x) * ny + yBase[h] + y; };
     std::vector<float> leafCost(total, 1e30f), weight((size_t)gw * gh);
     for (int y = 0; y < gh; y++) for (int x = 0; x < gw; x++) weight[y * gw + x] = importance(c, (x + .5f) * cw, (y + .5f) * ch);
@@ -239,36 +239,39 @@ std::vector<Tile> layoutAdaptive(const Context& c) {
         sum += cost / (l.w * l.h);
     }
 
-    auto solve = [&](float price, std::vector<int16_t>& cut) {
+    auto solve = [&](float price) {
+        // The lowest cost of every rectangle, for eight rows at once. What this writes beyond the last row
+        // belongs to taller rectangles, which follow, or to the end of the column.
         std::vector<float> cost(total);
-        std::vector<int> how(gh);
-        cut.resize(total);
+        std::vector<std::pair<const float*, const float*>> parts(gw + gh);
         for (int w = 1; w <= gw; w++)
             for (int h = 1; h <= gh; h++)
                 for (int x = 0; x + w <= gw; x++) {
-                    const int n = gh - h + 1;  // all rows at once
+                    int n = 0;
+                    for (int k = 1; k < w; k++) parts[n++] = {&cost[at(x, 0, k, h)], &cost[at(x + k, 0, w - k, h)]};
+                    for (int k = 1; k < h; k++) parts[n++] = {&cost[at(x, 0, w, k)], &cost[at(x, k, w, h - k)]};
                     const size_t i = at(x, 0, w, h);
-                    float* __restrict best = &cost[i];
-                    int* __restrict which = how.data();
-                    for (int y = 0; y < n; y++) { best[y] = leafCost[i + y] + price; which[y] = 0; }
-                    auto split = [&](const float* a, const float* b, int k) {
-                        for (int y = 0; y < n; y++) {
-                            float v = a[y] + b[y];
-                            which[y] = v < best[y] ? k : which[y];
-                            best[y] = v < best[y] ? v : best[y];
-                        }
-                    };
-                    for (int k = 1; k < w; k++) split(&cost[at(x, 0, k, h)], &cost[at(x + k, 0, w - k, h)], k);
-                    for (int k = 1; k < h; k++) split(&cost[at(x, 0, w, k)], &cost[at(x, k, w, h - k)], -k);
-                    for (int y = 0; y < n; y++) cut[i + y] = (int16_t)which[y];
+                    for (int y = 0; y <= gh - h; y += 8) {
+                        v8f best = load8(&leafCost[i + y]) + price;
+                        for (int k = 0; k < n; k++) best = min8(best, load8(parts[k].first + y) + load8(parts[k].second + y));
+                        store8(&cost[i + y], best);
+                    }
                 }
-    };
-    auto collect = [&](const std::vector<int16_t>& cut) {
+        // The cuts that lead there.
         std::vector<Tile> r;
         std::function<void(int, int, int, int)> go = [&](int x, int y, int w, int h) {
-            int k = cut[at(x, y, w, h)];
-            if (k > 0) { go(x, y, k, h); go(x + k, y, w - k, h); }
-            else if (k < 0) { go(x, y, w, -k); go(x, y - k, w, h + k); }
+            float best = leafCost[at(x, y, w, h)] + price;
+            int right = 0, down = 0;
+            for (int k = 1; k < w; k++) {
+                float v = cost[at(x, y, k, h)] + cost[at(x + k, y, w - k, h)];
+                if (v < best) { best = v; right = k; }
+            }
+            for (int k = 1; k < h; k++) {
+                float v = cost[at(x, y, w, k)] + cost[at(x, y + k, w, h - k)];
+                if (v < best) { best = v; right = 0; down = k; }
+            }
+            if (right) { go(x, y, right, h); go(x + right, y, w - right, h); }
+            else if (down) { go(x, y, w, down); go(x, y + down, w, h - down); }
             else r.push_back({(x + w / 2.f) * cw, (y + h / 2.f) * ch, w * cw, h * ch, 0, {}, 0});
         };
         go(0, 0, gw, gh);
@@ -282,11 +285,7 @@ std::vector<Tile> layoutAdaptive(const Context& c) {
     const int fan = 4;
     for (int round = 0; round < 4; round++) {
         std::vector<std::vector<Tile>> r(fan);
-        parallelFor(fan, 1, [&](int b, int, int) {
-            std::vector<int16_t> cut;
-            solve((float)std::exp(lo + (hi - lo) * (b + 1) / (fan + 1)), cut);
-            r[b] = collect(cut);
-        });
+        parallelFor(fan, 1, [&](int b, int, int) { r[b] = solve((float)std::exp(lo + (hi - lo) * (b + 1) / (fan + 1))); });
         if (!c.progress("Planning the layout", .85f + .15f * (round + 1) / 4)) return {};
         double nlo = lo, nhi = hi;
         for (int i = 0; i < fan; i++) {
