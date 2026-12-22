@@ -73,20 +73,27 @@ class Renderer(private val context: Context) {
         Canvas(mosaic).drawBitmap(area.toBitmap(), r.left.toFloat(), r.top.toFloat(), null)
     }
 
-    /** Draws tiles in order while the next photos are being decoded in parallel. */
+    /**
+     * Draws tiles in order while the next photos are being decoded in parallel. A few tiles need large photos, of
+     * which only some fit into memory at once.
+     */
     @OptIn(ExperimentalCoroutinesApi::class)
     private suspend fun draw(area: Area, tiles: List<ResultTile>, overlap: Boolean, onProgress: suspend (Float) -> Unit) = coroutineScope {
         val decoders = Dispatchers.IO.limitedParallelism(DECODERS)
         val pending = ArrayDeque<Pair<ResultTile, Deferred<Bitmap?>>>()
+        fun size(t: ResultTile) = photoWidth(t.chosen, t.w * area.scale).let { (it * it).toLong() }
+        var waiting = 0L
         var next = 0
         var buffer: IntArray? = null
         while (next < tiles.size || pending.isNotEmpty()) {
-            while (next < tiles.size && pending.size < 2 * DECODERS) {
+            while (next < tiles.size && pending.size < 2 * DECODERS && (pending.isEmpty() || waiting + size(tiles[next]) <= MAX_WAITING)) {
                 val t = tiles[next++]
+                waiting += size(t)
                 pending += t to async(decoders) { photo(t.chosen, t.w * area.scale) }
             }
             val (tile, photo) = pending.removeFirst()
             buffer = draw(area, tile, tile.chosen, photo.await(), overlap, buffer)
+            waiting -= size(tile)
             onProgress((next - pending.size) / tiles.size.toFloat())
         }
     }
@@ -102,9 +109,12 @@ class Renderer(private val context: Context) {
         return b ?: buffer
     }
 
+    /** How many pixels of a photo's width it takes to fill a tile that is [tileWidth] pixels wide. */
+    private fun photoWidth(p: Placement, tileWidth: Float) = min(OVERSAMPLING * tileWidth / p.s, MAX_SIDE)
+
     /** Loads just enough pixels for a tile that is [tileWidth] pixels wide, null if the photo is gone. */
     private fun photo(p: Placement, tileWidth: Float): Bitmap? = try {
-        Library.decode(Library.source(context, Library.uri(p.id))) { w, h -> min(OVERSAMPLING * tileWidth / p.s / w, 4096f / max(w, h)) }
+        Library.decode(Library.source(context, Library.uri(p.id))) { w, h -> min(photoWidth(p, tileWidth) / w, MAX_SIDE / max(w, h)) }
     } catch (e: Exception) { null }
 
     /** The tile with candidate [p] for the list of alternatives; [sharp] reads the original photo. */
@@ -120,6 +130,9 @@ class Renderer(private val context: Context) {
         /** How far collage shadows reach, as a fraction of the mosaic width; see drawShadow in renderer.cpp. */
         private const val REACH = .008f
         private const val OVERSAMPLING = 1.2f
+        private const val MAX_SIDE = 4096f
+        /** Pixels of photos that may be decoded in advance, four bytes each. */
+        private const val MAX_WAITING = 64_000_000L
         private val DECODERS = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
 
         fun path(tile: ResultTile, w: Float) = Path().apply {

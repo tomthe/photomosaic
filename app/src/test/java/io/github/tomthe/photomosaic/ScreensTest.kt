@@ -90,11 +90,11 @@ class ScreensTest {
         fun previewReady() = until(60_000) { vm.preview?.photos == 300 && !vm.previewing && vm.previewNote == null }
         previewReady()
         shot("4_setup")
-        val first = vm.preview!!
-        rule.onNodeWithContentDescription("Tiles").performSemanticsAction(SemanticsActions.SetProgress) { it(30f) }
-        until(5_000) { vm.settings.tiles == 30 }
-        until(60_000) { vm.preview !== first && !vm.previewing }
-        assertTrue(vm.preview!!.result.tiles.size in 25..35)
+        rule.onNodeWithContentDescription("Tiles").performSemanticsAction(SemanticsActions.SetProgress) { it(5f) }
+        until(5_000) { vm.settings.tiles == 6 }
+        until(60_000) { !vm.previewing && vm.preview!!.result.tiles.size == 6 }
+        until(60_000) { vm.preview!!.sharp }
+        shot("4_setup_few")
         rule.runOnUiThread { vm.settings = vm.settings.copy(tiles = 60) }
         until(60_000) { !vm.previewing && vm.preview!!.result.tiles.size in 50..70 }
         val promised = vm.preview!!.result

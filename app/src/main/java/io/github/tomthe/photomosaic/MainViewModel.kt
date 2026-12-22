@@ -112,7 +112,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun keepPreview() {
         val indexing = Library.index.map { it.running }.distinctUntilChanged()
         combine(snapshotFlow { wish }, indexing) { w, i -> w to i }.collectLatest { (w, indexing) ->
-            if (previewOf == w) return@collectLatest
+            if (previewOf == w) {
+                sharpen()
+                return@collectLatest
+            }
             previewOf = null
             if (w.target == null || w.photos.isEmpty()) return@collectLatest
             while (true) {
@@ -123,10 +126,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 } finally {
                     previewing = false
                 }
+                sharpen()
                 if (previewOf != null || !indexing) break
                 delay(3_000)  // then there are more photos to choose from
             }
         }
+    }
+
+    /** Draws the preview again from the original photos if the index has too little detail for its tiles. */
+    private suspend fun sharpen() {
+        val p = preview?.takeIf { it.result.large && !it.sharp } ?: return
+        val b = withContext(Dispatchers.Default) { Renderer(getApplication()).draw(p.result, (SKETCH * SKETCH / p.result.aspect).toInt()) }
+        if (preview === p) preview = Preview(p.result, b, p.photos, p.millis, sharp = true)
     }
 
     /** Returns whether the whole library took part. */

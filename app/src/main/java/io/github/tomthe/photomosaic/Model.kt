@@ -42,6 +42,8 @@ data class MosaicSettings(
 @Serializable
 data class FocusSpot(val x: Float, val y: Float, val r: Float)
 
+fun tiles(count: Int) = if (count == 1) "1 tile" else "$count tiles"
+
 enum class Status { QUEUED, RUNNING, DONE, FAILED }
 
 @Serializable
@@ -112,6 +114,9 @@ data class ResultTile(
 data class MosaicResult(val aspect: Float, val tiles: List<ResultTile>) {
     /** Photos of a collage lie on top of each other, the tiles of the other styles side by side. */
     val overlapping by lazy { tiles.all { it.poly.isEmpty() } && tiles.sumOf { it.w.toDouble() * it.h } * aspect > 1.01 }
+
+    /** Whether the tiles are so large that the thumbnails in the index look blurred in them. */
+    val large get() = tiles.size <= 60
 
     /** Topmost tile at a position given in fractions of the width. */
     fun tileAt(x: Float, y: Float) = tiles.indexOfLast { it.contains(x, y) }

@@ -29,6 +29,9 @@ import java.util.Locale
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
+/** The fewer tiles there are, the more a single one matters. */
+private val TILES = (1..20) + (22..40 step 2) + (45..100 step 5) + (110..300 step 10)
+
 @Composable
 fun SetupScreen(vm: MainViewModel) {
     val target = vm.target ?: return
@@ -117,7 +120,9 @@ private fun Settings(vm: MainViewModel, usable: Int, spot: Float, setSpot: (Floa
             }
             Text(s.style.hint, style = MaterialTheme.typography.bodySmall)
         }
-        Setting("Tiles", "${s.tiles}", s.tiles.toFloat(), 30f..300f) { vm.settings = s.copy(tiles = (it / 5).roundToInt() * 5) }
+        Setting("Tiles", "${s.tiles}", TILES.indexOfFirst { it >= s.tiles }.toFloat(), 0f..TILES.lastIndex.toFloat(), "Left: large photos that are easy to recognise. Right: the picture gets more exact.") {
+            vm.settings = s.copy(tiles = TILES[it.roundToInt()])
+        }
         if (s.style != Style.GRID) Setting("Variety of tile sizes", percent(s.variation), s.variation, 0f..1f) { vm.settings = s.copy(variation = it) }
         Setting("Match contrast lines", percent(s.lines), s.lines, 0f..1f, "Left: accurate colours. Right: edges in the right place.") { vm.settings = s.copy(lines = it) }
         Setting("Recolour photos", if (s.recolor < .01f) "Off" else percent(s.recolor), s.recolor, 0f..1f, "Shifts brightness, contrast and tint towards the picture.") { vm.settings = s.copy(recolor = it) }

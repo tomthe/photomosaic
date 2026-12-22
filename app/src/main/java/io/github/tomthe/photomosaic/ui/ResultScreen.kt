@@ -43,6 +43,7 @@ import io.github.tomthe.photomosaic.MainViewModel
 import io.github.tomthe.photomosaic.MosaicResult
 import io.github.tomthe.photomosaic.Renderer
 import io.github.tomthe.photomosaic.Status
+import io.github.tomthe.photomosaic.tiles
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
@@ -92,7 +93,7 @@ fun ResultScreen(vm: MainViewModel, id: String) {
         }
         if (mosaic == null) withContext(Dispatchers.IO) { BitmapFactory.decodeFile(vm.projects.preview(id).path) }?.let { show(it, false) }
         val r = withContext(Dispatchers.IO) { vm.projects.result(id) }
-        if (!done && r != null) show(withContext(Dispatchers.IO) { renderer.sketch(r, 1600) }, false)
+        if (!done && r != null) show(withContext(Dispatchers.IO) { if (r.large) renderer.draw(r, (1600 * 1600 / r.aspect).toInt()) else renderer.sketch(r, 1600) }, false)
         original = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(vm.projects.target(id).path) }
         result = r
         if (done) {
@@ -162,7 +163,7 @@ fun ResultScreen(vm: MainViewModel, id: String) {
 
     Scaffold(
         topBar = {
-            BackBar("${project.tileCount} tiles", vm::back) {
+            BackBar(tiles(project.tileCount), vm::back) {
                 IconButton({ export(false, false) }, enabled = !busy && full) { Icon(Icons.Default.Save, "Save to gallery") }
                 IconButton({ export(overlay > 0, true) }, enabled = !busy && full) { Icon(Icons.Default.Share, "Share") }
                 IconButton({ menu = true }) { Icon(Icons.Default.MoreVert, "More") }
@@ -252,7 +253,7 @@ fun ResultScreen(vm: MainViewModel, id: String) {
         text = {
             Text(
                 listOfNotNull(
-                    "${project.tileCount} tiles, ${project.settings.style.label.lowercase()}",
+                    "${tiles(project.tileCount)}, ${project.settings.style.label.lowercase()}",
                     mosaic?.let { "${it.width} × ${it.height} pixels" },
                     "Chosen from ${project.photos} photos in ${seconds(project.matchMillis)}".takeIf { project.matchMillis > 0 },
                     "Drawn in ${seconds(project.drawMillis)}".takeIf { project.drawMillis > 0 },

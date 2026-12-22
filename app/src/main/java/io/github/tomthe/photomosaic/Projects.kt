@@ -14,8 +14,8 @@ import java.util.concurrent.ConcurrentHashMap
 
 data class JobProgress(val stage: String, val fraction: Float)
 
-/** A mosaic whose photos have been chosen, with a quick [sketch] of it. */
-class Preview(val result: MosaicResult, val sketch: Bitmap, val photos: Int, val millis: Long)
+/** A mosaic whose photos have been chosen, with a [sketch] of it, which is [sharp] if it shows the original photos. */
+class Preview(val result: MosaicResult, val sketch: Bitmap, val photos: Int, val millis: Long, val sharp: Boolean = false)
 
 /** All mosaics, each in its own folder: project.json, target.png, result.json, mosaic.jpg, preview.jpg. */
 class Projects(private val context: Context) {

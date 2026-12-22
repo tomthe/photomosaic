@@ -61,6 +61,22 @@ class PipelineTest {
     }
 
     @Test
+    fun aFewTilesCoverThePictureToo() = runBlocking {
+        FakeGallery.install(40)
+        val photos = Library.query(app)
+        Library.sync(app, photos) {}
+        val target = FakeGallery.target()
+        val bottom = target.height / target.width.toFloat()
+        for (style in Style.entries) for (n in listOf(1, 2, 5, 12)) {
+            val r = Engine.match(app, target, MosaicSettings(style = style, tiles = n), emptyList(), photos) { _, _ -> true }!!
+            // Not every number makes an even grid.
+            assertEquals("$style", n.toDouble(), r.tiles.size.toDouble(), if (style == Style.GRID) 1.0 else 0.0)
+            for (y in 0..40) for (x in 0..40) assertTrue("$style with $n tiles has a hole", r.tileAt(.001f + x * .02495f, (.001f + y * .02495f) * bottom) >= 0)
+            if (n == 5) assertEquals(OUTPUT_PIXELS.toDouble(), Renderer(app).draw(r).run { width.toDouble() * height }, 2e4)
+        }
+    }
+
+    @Test
     fun swappingATileOnlyChangesItsSurroundings() = swap(Style.ADAPTIVE)
 
     @Test
