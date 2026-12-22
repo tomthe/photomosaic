@@ -1,0 +1,124 @@
+package io.github.tomthe.photomosaic
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.BitmapFactory
+import android.util.Log
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingWorkPolicy
+import androidx.work.ForegroundInfo
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+/** Brings the photo index up to date, then works through the queue. */
+class MosaicWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    private val app = context.applicationContext as App
+    private val projects = app.projects
+    private var notified = 0L
+
+    override suspend fun doWork(): Result = withContext(Dispatchers.Default) {
+        if (!Library.hasFullAccess(app)) return@withContext Result.success()
+        val photos = Library.query(app)
+        if (projects.nextQueued() != null || Library.outdated(app, photos).size > 20) foreground("Preparing", -1f)
+        try {
+            Library.sync(app, photos) { foreground("Indexing photos", it) }
+        } catch (e: SecurityException) {
+            Log.w("Mosaic", "Photo access withdrawn", e)
+            return@withContext Result.success()  // the queue waits until access is back
+        }
+        while (true) {
+            val p = projects.nextQueued() ?: break
+            process(p, photos)
+        }
+        Result.success()
+    }
+
+    private suspend fun process(p: Project, photos: List<Photo>) {
+        projects.update(p.id) { it.copy(status = Status.RUNNING, error = null) }
+        notified = 0
+        report(p, "Matching photos", 0f)
+        try {
+            val target = checkNotNull(BitmapFactory.decodeFile(projects.target(p.id).path)) { "The picture is missing" }
+            val allowed = Library.select(photos, p.settings)
+            check(allowed.isNotEmpty()) { "No photos match the chosen albums and age" }
+            val text = Engine.generate(
+                Engine.handle(app), Library.pixels(target), target.width, target.height, p.settings.engineParams(),
+                p.focus.flatMap { listOf(it.x, it.y, it.r) }.toFloatArray(), LongArray(allowed.size) { allowed[it].id },
+            ) { stage, f ->
+                projects.progress.value = mapOf(p.id to JobProgress(stage, f))
+                !isStopped && !projects.isCancelled(p.id)
+            }
+            if (text == null) {
+                if (isStopped) throw CancellationException("stopped")
+                return  // deleted while running
+            }
+            check(!text.startsWith("!")) { text.drop(1) }
+            val result = json.decodeFromString<MosaicResult>(text)
+            val renderer = Renderer(app)
+            val out = renderer.createBitmap(p.aspect)
+            renderer.draw(result, out) {
+                report(p, "Drawing", it)
+                if (projects.isCancelled(p.id)) throw Deleted()
+            }
+            projects.saveResult(p.id, result)
+            projects.saveMosaic(p.id, out)
+            projects.update(p.id) { it.copy(status = Status.DONE, tileCount = result.tiles.size, revision = it.revision + 1) }
+        } catch (_: Deleted) {
+        } catch (e: CancellationException) {
+            projects.update(p.id) { it.copy(status = Status.QUEUED) }
+            throw e
+        } catch (e: Throwable) {  // includes OutOfMemoryError: one bad job must not stop the queue
+            Log.e("Mosaic", "Job failed", e)
+            projects.update(p.id) { it.copy(status = Status.FAILED, error = e.message ?: e.javaClass.simpleName) }
+        } finally {
+            projects.progress.value = emptyMap()
+        }
+    }
+
+    private class Deleted : Exception()
+
+    private suspend fun report(p: Project, stage: String, f: Float) {
+        projects.progress.value = mapOf(p.id to JobProgress(stage, f))
+        foreground("$stage, ${projects.all.value.count { it.status == Status.QUEUED }} more in the queue", f)
+    }
+
+    private suspend fun foreground(text: String, fraction: Float) {
+        val now = System.currentTimeMillis()
+        if (now - notified < 700) return
+        notified = now
+        // Refused when started from the background; the work then simply runs without the notification.
+        try { setForeground(info(text, fraction)) } catch (e: IllegalStateException) { Log.w("Mosaic", "No foreground service", e) }
+    }
+
+    override suspend fun getForegroundInfo() = info("Working", -1f)
+
+    private fun info(text: String, fraction: Float): ForegroundInfo {
+        app.getSystemService(NotificationManager::class.java)
+            .createNotificationChannel(NotificationChannel(CHANNEL, "Mosaic queue", NotificationManager.IMPORTANCE_LOW))
+        val open = PendingIntent.getActivity(app, 0, Intent(app, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val n = Notification.Builder(app, CHANNEL).setSmallIcon(R.drawable.ic_notification).setContentTitle("Photomosaic")
+            .setContentText(text).setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
+            .setProgress(100, (fraction * 100).toInt(), fraction < 0).build()
+        return ForegroundInfo(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+    }
+
+    companion object {
+        private const val CHANNEL = "queue"
+
+        fun start(context: Context) {
+            // Appending instead of keeping: a job added while the worker is finishing must not be missed.
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                "mosaic", ExistingWorkPolicy.APPEND_OR_REPLACE, OneTimeWorkRequestBuilder<MosaicWorker>().build(),
+            )
+        }
+    }
+}
