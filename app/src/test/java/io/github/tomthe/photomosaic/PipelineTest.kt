@@ -2,12 +2,12 @@ package io.github.tomthe.photomosaic
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.RectF
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.work.ListenableWorker
 import androidx.work.testing.TestListenableWorkerBuilder
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -68,44 +68,43 @@ class PipelineTest {
 
     private fun swap(style: Style) = runBlocking {
         FakeGallery.install(200)
-        val p = app.projects.create(FakeGallery.target(), MosaicSettings(tiles = 40, style = style), emptyList())
+        // Without tilt nothing but the overlap tells a collage from the other styles.
+        val p = app.projects.create(FakeGallery.target(), MosaicSettings(tiles = 40, style = style, maxTilt = 0f), emptyList())
         work()
         val r = app.projects.result(p.id)!!
+        assertEquals(style == Style.COLLAGE, r.overlapping)
         val renderer = Renderer(app)
-        val before = renderer.createBitmap(r.aspect, 300_000)
-        renderer.draw(r, before)
+        val before = renderer.draw(r, 300_000)
         val tile = r.tiles[17]
         val swapped = r.withPick(17, 3)
-        val region = Renderer.bounds(tile, before.width.toFloat()).apply { inset(-2f, -2f) }
         val patched = before.copy(Bitmap.Config.ARGB_8888, true)
-        renderer.draw(swapped, patched, region)
-        val full = renderer.createBitmap(r.aspect, 300_000)
-        renderer.draw(swapped, full)
-        val a = Library.pixels(before); val b = Library.pixels(patched); val c = Library.pixels(full)
-        val grown = RectF(region).apply { inset(-1f, -1f) }
-        var changed = 0; var wrong = 0; var worst = 0
-        for (i in a.indices) {
-            if (a[i] != b[i]) { changed++; assertTrue(grown.contains((i % before.width).toFloat(), (i / before.width).toFloat())) }
-            val off = (0..16 step 8).maxOf { abs((b[i] shr it and 255) - (c[i] shr it and 255)) }
-            worst = maxOf(worst, off)
-            if (off > 3) wrong++
-        }
-        assertTrue(changed > 1000)
-        // Edges cut off by the region are antialiased slightly differently.
-        assertTrue("$wrong pixels differ from a full redraw, by up to $worst", wrong < 150 && worst < 50)
+        renderer.redraw(swapped, 17, patched)
+        val a = Library.pixels(before); val b = Library.pixels(patched)
+        assertArrayEquals("Differs from a full redraw", Library.pixels(renderer.draw(swapped, 300_000)), b)
+        val around = Renderer.bounds(tile, before.width.toFloat()).apply { inset(-2f, -2f) }
+        val changed = a.indices.filter { a[it] != b[it] }
+        assertTrue("${changed.size} pixels changed", changed.size > 1000)
+        assertTrue(changed.all { around.contains((it % before.width).toFloat(), (it / before.width).toFloat()) })
         if (style == Style.ADAPTIVE) assertEquals(17, r.tileAt(tile.cx, tile.cy))
+        val d = difference(renderer.sketch(r, 632), before)
+        assertTrue("The sketch differs by $d", d < 4)
     }
 
     @Test
-    fun indexIsReusedAndFollowsTheLibrary() = runBlocking {
-        FakeGallery.install(60)
+    fun aFinishedPreviewIsOnlyDrawn() = runBlocking {
+        FakeGallery.install(120)
         val photos = Library.query(app)
-        assertEquals(60, photos.size)
         Library.sync(app, photos) {}
-        assertEquals(0, Library.outdated(app, photos).size)
-        assertEquals(1, Library.outdated(app, listOf(photos[0].copy(modified = 5))).size)
-        Library.sync(app, photos.take(10)) {}
-        assertEquals(50, Library.outdated(app, photos).size)
-        assertEquals(20, Library.select(photos, MosaicSettings(albums = setOf(1))).size)
+        val settings = MosaicSettings(tiles = 30)
+        val target = FakeGallery.target()
+        val r = Engine.match(app, target, settings, emptyList(), photos) { _, _ -> true }!!
+        val marked = r.withPick(5, 2)  // recognisable: matching never returns another pick than 0
+        val p = app.projects.create(target, settings, emptyList(), Preview(marked, Renderer(app).sketch(marked, 500), 120, 77))
+        assertEquals(r.tiles.size, p.tileCount)
+        work()
+        assertEquals(Status.DONE, app.projects[p.id]!!.status)
+        assertEquals(marked, app.projects.result(p.id))
+        assertEquals(77, app.projects[p.id]!!.matchMillis)
+        assertEquals(null, Engine.match(app, target, settings, emptyList(), photos) { _, _ -> false })
     }
 }

@@ -23,8 +23,9 @@ data class MosaicSettings(
     val variation: Float = 0.5f,
     val mirror: Boolean = true,
     val maxUses: Int = 1,
-    val zoom: Float = 1.5f,
-    val lively: Float = 0.4f,
+    val lively: Float = 0.5f,
+    /** 0 = crop photos freely to fit better, 1 = show as much of each photo as possible. */
+    val whole: Float = 0.4f,
     /** MediaStore bucket ids; empty = every album. */
     val albums: Set<Long> = emptySet(),
     /** Only photos of the last n years; 0 = any age. */
@@ -32,8 +33,8 @@ data class MosaicSettings(
 ) {
     /** Order matches jni.cpp. */
     fun engineParams() = floatArrayOf(
-        tiles.toFloat(), recolor, lines, maxTilt, variation, if (mirror) 1f else 0f, maxUses.toFloat(), zoom,
-        style.ordinal.toFloat(), lively,
+        tiles.toFloat(), recolor, lines, maxTilt, variation, if (mirror) 1f else 0f, maxUses.toFloat(),
+        style.ordinal.toFloat(), lively, whole,
     )
 }
 
@@ -52,20 +53,25 @@ data class Project(
     val focus: List<FocusSpot> = emptyList(),
     val status: Status = Status.QUEUED,
     val error: String? = null,
+    /** 0 until the photos have been chosen. From then on the mosaic can be looked at. */
     val tileCount: Int = 0,
-    /** Changes whenever the mosaic image was rewritten. */
+    /** Changes whenever an image of the mosaic was rewritten. */
     val revision: Int = 0,
+    val photos: Int = 0,
+    val matchMillis: Long = 0,
+    val drawMillis: Long = 0,
 )
 
 /**
  * A photo placed in a tile: photo = (x, y) + scale * R(t) * M * tile, M mirroring x if m = 1. x and y are
  * fractions of the photo's width and height, s is the crop width as a fraction of the photo width.
- * g, my, dy, db, dr describe the recolouring in YCbCr.
+ * g, my, dy, db, dr describe the recolouring in YCbCr: contrast around the brightness my, then a shift. sl holds
+ * what is added towards the edges of the tile: Y to the right, Y to the bottom, the same for Cb and Cr.
  */
 @Serializable
 data class Placement(
     val id: Long, val x: Float, val y: Float, val s: Float, val t: Float, val m: Int,
-    val g: Float, val my: Float, val dy: Float, val db: Float, val dr: Float, val e: Float,
+    val g: Float, val my: Float, val dy: Float, val db: Float, val dr: Float, val sl: List<Float> = List(6) { 0f }, val e: Float,
 )
 
 /** Lengths are fractions of the mosaic width, a is the tile's rotation in radians. */
@@ -75,6 +81,10 @@ data class ResultTile(
     val poly: List<Float>, val cands: List<Placement>, val pick: Int = 0,
 ) {
     val chosen get() = cands[pick]
+
+    /** Tile with candidate [p] as expected by jni.cpp. */
+    fun pack(p: Placement = chosen) =
+        floatArrayOf(cx, cy, w, h, a, p.x, p.y, p.s, p.t, p.m.toFloat(), p.g, p.my, p.dy, p.db, p.dr) + p.sl + poly
 
     /** Outline as x, y pairs. */
     fun outline(): List<Float> {
@@ -100,6 +110,9 @@ data class ResultTile(
 
 @Serializable
 data class MosaicResult(val aspect: Float, val tiles: List<ResultTile>) {
+    /** Photos of a collage lie on top of each other, the tiles of the other styles side by side. */
+    val overlapping by lazy { tiles.all { it.poly.isEmpty() } && tiles.sumOf { it.w.toDouble() * it.h } * aspect > 1.01 }
+
     /** Topmost tile at a position given in fractions of the width. */
     fun tileAt(x: Float, y: Float) = tiles.indexOfLast { it.contains(x, y) }
     fun withPick(tile: Int, pick: Int) =

@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import io.github.tomthe.photomosaic.MainViewModel
 import io.github.tomthe.photomosaic.MosaicResult
 import io.github.tomthe.photomosaic.Renderer
+import io.github.tomthe.photomosaic.Status
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
@@ -71,20 +72,32 @@ fun ResultScreen(vm: MainViewModel, id: String) {
     val project = projects.find { it.id == id } ?: return
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val progress by vm.projects.progress.collectAsState()
+    val done = project.status == Status.DONE
     val renderer = remember { Renderer(context.applicationContext) }
     val edits = remember { Mutex() }
 
     var mosaic by remember { mutableStateOf<Bitmap?>(null) }
+    /** Whether [mosaic] is the finished picture and not a small stand-in. */
+    var full by remember { mutableStateOf(false) }
     var original by remember { mutableStateOf<Bitmap?>(null) }
     var result by remember { mutableStateOf<MosaicResult?>(null) }
     var version by remember { mutableIntStateOf(0) }
-    LaunchedEffect(id) {
-        withContext(Dispatchers.IO) {
-            val o = BitmapFactory.decodeFile(vm.projects.target(id).path)
-            val r = vm.projects.result(id)
-            val m = BitmapFactory.decodeFile(vm.projects.mosaic(id).path, BitmapFactory.Options().apply { inMutable = true })
-            withContext(Dispatchers.Main) { original = o; result = r; mosaic = m }
-            if (m == null) withContext(Dispatchers.Main) { vm.message = "The mosaic can't be loaded" }
+    var view by remember { mutableStateOf<View?>(null) }
+    LaunchedEffect(id, done) {
+        fun show(b: Bitmap, finished: Boolean) {
+            mosaic?.let { old -> view = view?.let { it.copy(scale = it.scale * old.width / b.width) } }
+            mosaic = b
+            full = finished
+        }
+        if (mosaic == null) withContext(Dispatchers.IO) { BitmapFactory.decodeFile(vm.projects.preview(id).path) }?.let { show(it, false) }
+        val r = withContext(Dispatchers.IO) { vm.projects.result(id) }
+        if (!done && r != null) show(withContext(Dispatchers.IO) { renderer.sketch(r, 1600) }, false)
+        original = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(vm.projects.target(id).path) }
+        result = r
+        if (done) {
+            val m = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(vm.projects.mosaic(id).path, BitmapFactory.Options().apply { inMutable = true }) }
+            if (m == null) vm.message = "The mosaic can't be loaded" else show(m, true)
         }
     }
 
@@ -92,23 +105,23 @@ fun ResultScreen(vm: MainViewModel, id: String) {
     var selected by remember { mutableIntStateOf(-1) }
     var menu by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var details by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var screen by remember { mutableStateOf(IntSize.Zero) }
-    var view by remember { mutableStateOf<View?>(null) }
 
     fun export(withOverlay: Boolean, share: Boolean) {
-        val m = mosaic ?: return
+        val m = mosaic?.takeIf { full } ?: return
         busy = true
         scope.launch {
             val r = runCatching {
                 withContext(Dispatchers.IO) {
                     edits.withLock {
                         val o = original
-                        if (!withOverlay || o == null) vm.projects.exportToGallery(m) else {
+                        if (!withOverlay || o == null) vm.projects.exportToGallery(id) else {
                             val b = m.copy(Bitmap.Config.ARGB_8888, true)
                             val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG).apply { alpha = (overlay * 255).toInt() }
                             android.graphics.Canvas(b).drawBitmap(o, null, RectF(0f, 0f, b.width.toFloat(), b.height.toFloat()), paint)
-                            vm.projects.exportToGallery(b).also { b.recycle() }
+                            vm.projects.exportToGallery(id, b).also { b.recycle() }
                         }
                     }
                 }
@@ -125,7 +138,7 @@ fun ResultScreen(vm: MainViewModel, id: String) {
     }
 
     fun swap(tile: Int, pick: Int) {
-        val m = mosaic ?: return
+        val m = mosaic?.takeIf { full } ?: return
         val old = result ?: return
         if (old.tiles[tile].pick == pick) return
         val new = old.withPick(tile, pick)
@@ -136,9 +149,9 @@ fun ResultScreen(vm: MainViewModel, id: String) {
                 edits.withLock {
                     // Drawing the latest state makes quick successive swaps end up right.
                     val latest = result ?: new
-                    val region = Renderer.bounds(latest.tiles[tile], m.width.toFloat()).apply { inset(-2f, -2f) }
-                    renderer.draw(latest, m, region)
+                    renderer.redraw(latest, tile, m)
                     withContext(Dispatchers.Main) { version++ }
+                    if (result !== latest) return@withLock  // the next swap is waiting already and will save both
                     vm.projects.saveResult(id, latest)
                     vm.projects.saveMosaic(id, m)
                     vm.projects.update(id) { it.copy(revision = it.revision + 1) }
@@ -150,11 +163,12 @@ fun ResultScreen(vm: MainViewModel, id: String) {
     Scaffold(
         topBar = {
             BackBar("${project.tileCount} tiles", vm::back) {
-                IconButton({ export(false, false) }, enabled = !busy && mosaic != null) { Icon(Icons.Default.Save, "Save to gallery") }
-                IconButton({ export(overlay > 0, true) }, enabled = !busy && mosaic != null) { Icon(Icons.Default.Share, "Share") }
+                IconButton({ export(false, false) }, enabled = !busy && full) { Icon(Icons.Default.Save, "Save to gallery") }
+                IconButton({ export(overlay > 0, true) }, enabled = !busy && full) { Icon(Icons.Default.Share, "Share") }
                 IconButton({ menu = true }) { Icon(Icons.Default.MoreVert, "More") }
                 DropdownMenu(menu, { menu = false }) {
-                    DropdownMenuItem({ Text("Save with the overlay as shown") }, { menu = false; export(true, false) }, enabled = !busy && overlay > 0)
+                    DropdownMenuItem({ Text("Save with the overlay as shown") }, { menu = false; export(true, false) }, enabled = !busy && full && overlay > 0)
+                    if (done) DropdownMenuItem({ Text("Details") }, { menu = false; details = true })
                     DropdownMenuItem({ Text("New version with other settings") }, { menu = false; vm.remix(project) })
                     DropdownMenuItem({ Text("Delete") }, { menu = false; confirmDelete = true }, leadingIcon = { Icon(Icons.Default.Delete, null) })
                 }
@@ -164,7 +178,11 @@ fun ResultScreen(vm: MainViewModel, id: String) {
             Surface(tonalElevation = 3.dp) {
                 Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(16.dp, 8.dp)) {
                     val r = result
-                    if (selected >= 0 && r != null) Swaps(renderer, r, selected, { swap(selected, it) }) { selected = -1 }
+                    if (selected >= 0 && r != null && full) Swaps(renderer, r, selected, { swap(selected, it) }) { selected = -1 }
+                    if (!done) {
+                        Text(if (project.status == Status.FAILED) project.error ?: "Failed" else "Sketch. The full picture is being drawn.", style = MaterialTheme.typography.bodySmall)
+                        if (project.status == Status.RUNNING) LinearProgressIndicator({ progress[id]?.fraction ?: 0f }, Modifier.fillMaxWidth().padding(vertical = 4.dp))
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("Original"); Spacer(Modifier.width(12.dp))
                         Slider(overlay, { overlay = it }, Modifier.weight(1f).semantics { contentDescription = "Overlay the original" })
@@ -175,7 +193,7 @@ fun ResultScreen(vm: MainViewModel, id: String) {
                         FilledTonalButton({
                             if (m != null) view = if (atFit) View(fit, Offset((screen.width - m.width * fit) / 2, (screen.height - m.height * fit) / 2))
                                 .let { it.zoom(1 / it.scale, Offset(screen.width / 2f, screen.height / 2f), fit) }.clamped(screen, m.width, m.height) else null
-                        }) { Text(if (atFit) "100 %" else "Fit") }
+                        }, enabled = full) { Text(if (atFit) "100 %" else "Fit") }
                     }
                 }
             }
@@ -204,7 +222,7 @@ fun ResultScreen(vm: MainViewModel, id: String) {
                             onTap = { o ->
                                 val p = (o - current.offset) / (current.scale * m.width)
                                 val t = result?.tileAt(p.x, p.y) ?: -1
-                                selected = if (t == selected) -1 else t
+                                selected = if (t == selected || !full) -1 else t
                             },
                         )
                     },
@@ -222,6 +240,19 @@ fun ResultScreen(vm: MainViewModel, id: String) {
             if (busy) CircularProgressIndicator()
         }
     }
+    if (details) AlertDialog(
+        { details = false }, title = { Text("Details") }, confirmButton = { TextButton({ details = false }) { Text("Close") } },
+        text = {
+            Text(
+                listOfNotNull(
+                    "${project.tileCount} tiles, ${project.settings.style.label.lowercase()}",
+                    mosaic?.let { "${it.width} × ${it.height} pixels" },
+                    "Chosen from ${project.photos} photos in ${seconds(project.matchMillis)}".takeIf { project.matchMillis > 0 },
+                    "Drawn in ${seconds(project.drawMillis)}".takeIf { project.drawMillis > 0 },
+                ).joinToString("\n"),
+            )
+        },
+    )
     if (confirmDelete) AlertDialog(
         { confirmDelete = false }, title = { Text("Delete this mosaic?") }, text = { Text("Copies saved to the gallery are kept.") },
         confirmButton = { TextButton({ confirmDelete = false; vm.delete(project) }) { Text("Delete") } },
@@ -241,7 +272,9 @@ private fun Swaps(renderer: Renderer, r: MosaicResult, index: Int, choose: (Int)
         }
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             itemsIndexed(tile.cands, key = { i, _ -> "$index/$i" }) { i, p ->
-                val b by produceState<Bitmap?>(null, index, i) { value = withContext(Dispatchers.IO) { renderer.preview(tile, p, 240) } }
+                val b by produceState<Bitmap?>(null, index, i) {
+                    for (sharp in listOf(false, true)) value = withContext(Dispatchers.IO) { renderer.preview(tile, p, 240, sharp) }
+                }
                 Column(Modifier.clickable { choose(i) }, horizontalAlignment = Alignment.CenterHorizontally) {
                     Box(
                         Modifier.size(88.dp).border(if (i == tile.pick) 3.dp else 0.dp, if (i == tile.pick) MaterialTheme.colorScheme.primary else Color.Transparent),

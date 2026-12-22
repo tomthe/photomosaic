@@ -1,3 +1,4 @@
+#include <numeric>
 #include "layout.h"
 
 namespace mosaic {
@@ -70,74 +71,22 @@ static void fillHidden(const Context& c, const Tile& t, int n, std::initializer_
     }
 }
 
-Desc describeTile(const Context& c, const Tile& t, float* energy) {
-    float y[DESC_N * DESC_N], cb[DESC_N * DESC_N / 4], cr[DESC_N * DESC_N / 4];
+Desc describeTile(const Context& c, const Tile& t) {
+    constexpr int N = 16;
+    Raster r;
+    r.resize(N, N);
     float cs = std::cos(t.angle), sn = std::sin(t.angle);
-    sampleGrid(c.target, t.cx, t.cy, cs * t.w, sn * t.w, -sn * t.h, cs * t.h, DESC_N, y, cb, cr);
+    sampleGrid(c.target, t.cx, t.cy, cs * t.w, sn * t.w, -sn * t.h, cs * t.h, N, N, r.y.data(), r.cb.data(), r.cr.data());
     if (!t.poly.empty() || !t.mask.empty()) {
-        fillHidden(c, t, DESC_N, {y});
-        fillHidden(c, t, DESC_N / 2, {cb, cr});
+        fillHidden(c, t, N, {r.y.data()});
+        fillHidden(c, t, N / 2, {r.cb.data(), r.cr.data()});
     }
+    Projector p;
+    p.rows(r, 0, N, 0, N);
     Desc d;
-    describe(y, cb, cr, c.weights, d, energy);
+    p.describe(0, N, c.coder, d);
     return d;
 }
-
-Desc describePhoto(const Context& c, const Image& im, const Xform& x, float aspect) {
-    float y[DESC_N * DESC_N], cb[DESC_N * DESC_N / 4], cr[DESC_N * DESC_N / 4];
-    float w = x.s * std::sqrt(aspect), h = x.s / std::sqrt(aspect);
-    float cs = std::cos(x.theta), sn = std::sin(x.theta);
-    sampleGrid(im, x.cx, x.cy, cs * w, sn * w, -sn * h, cs * h, DESC_N, y, cb, cr);
-    Desc d;
-    float energy;
-    describe(y, cb, cr, c.weights, d, &energy);
-    d.dc[3] = dullness(energy, c.s.lively);
-    return d;
-}
-
-static void halfExtent(float theta, float aspect, float& ex, float& ey) {
-    float tw = std::sqrt(aspect), th = 1 / tw, c = std::fabs(std::cos(theta)), s = std::fabs(std::sin(theta));
-    ex = (c * tw + s * th) / 2;
-    ey = (s * tw + c * th) / 2;
-}
-
-void clampPlacement(Xform& x, int w, int h, float aspect, float zoomMax) {
-    float ex, ey;
-    halfExtent(x.theta, aspect, ex, ey);
-    float smax = std::min(w / 2.f / ex, h / 2.f / ey);
-    x.s = std::clamp(x.s, smax / zoomMax, smax);
-    ex *= x.s; ey *= x.s;
-    x.cx = ex * 2 >= w ? w / 2.f : std::clamp(x.cx, ex, w - ex);
-    x.cy = ey * 2 >= h ? h / 2.f : std::clamp(x.cy, ey, h - ey);
-}
-
-void enumeratePlacements(int w, int h, float aspect, float maxTilt, float zoomMax, bool dense,
-                         std::vector<Xform>& out) {
-    out.clear();
-    int sideAngles = dense && maxTilt > .5f ? (int)std::ceil(maxTilt / 12.5f) : 0;
-    int zooms = zoomMax < 1.1f ? 1 : dense ? std::max(2, (int)std::lrint(std::log(zoomMax) / std::log(1.25f)) + 1) : 2;
-    for (int a = -sideAngles; a <= sideAngles; a++) {
-        float th = sideAngles ? (float)(maxTilt * M_PI / 180 * a / sideAngles) : 0;
-        float ex, ey;
-        halfExtent(th, aspect, ex, ey);
-        float smax = std::min(w / 2.f / ex, h / 2.f / ey);
-        for (int z = 0; z < zooms; z++) {
-            float s = smax / (zooms > 1 ? std::pow(zoomMax, (float)z / (zooms - 1)) : 1);
-            if (!dense && z == 1) s = smax / std::sqrt(zoomMax);
-            float fx = std::max(0.f, w - 2 * ex * s), fy = std::max(0.f, h - 2 * ey * s);
-            float step = s * (dense ? .25f : .3f);
-            int nx = 1 + std::min(4, (int)std::lrint(fx / step)), ny = 1 + std::min(4, (int)std::lrint(fy / step));
-            for (int j = 0; j < ny; j++)
-                for (int i = 0; i < nx; i++)
-                    out.push_back({ex * s + (nx > 1 ? fx * i / (nx - 1) : fx / 2),
-                                   ey * s + (ny > 1 ? fy * j / (ny - 1) : fy / 2), s, th, false});
-        }
-    }
-}
-
-ScanMetric::ScanMetric(const Settings& s, const DescWeights& w)
-    : rangeY(60 * s.recolor), rangeC(36 * s.recolor), wY(1.2f - .5f * s.lines), wC(2.0f - .8f * s.lines),
-      acScale(1 / (w.scale * w.scale)) {}
 
 std::vector<Tile> layoutGrid(const Context& c) {
     float W = c.target.w, H = c.target.h;
@@ -155,14 +104,13 @@ std::vector<Tile> layoutGrid(const Context& c) {
 std::vector<Tile> layoutAdaptive(const Context& c) {
     if (c.s.variation < .02f) return layoutGrid(c);
     const float W = c.target.w, H = c.target.h;
-    const float perTile = 2 + 5 * c.s.variation;
-    const int maxSide = 2 + (int)std::lrint(6 * c.s.variation);
-    const float units = c.s.tiles * perTile;
+    const float units = std::min(c.s.tiles * (2.5f + 8 * c.s.variation), std::max(1000.f, c.s.tiles * 4.f));
+    const int maxSide = 2 + (int)std::lrint(8 * c.s.variation);
     const int gw = std::max(2, (int)std::lrint(std::sqrt(units * W / H)));
     const int gh = std::max(2, (int)std::lrint(units / gw));
     const float cw = W / gw, ch = H / gh;
 
-    struct Leaf { int x, y, w, h, cls; float energy; float best[3]; Desc d; };
+    struct Leaf { int x, y, w, h, cls; };
     std::vector<Leaf> leaves;
     std::vector<float> aspects;
     for (int h = 1; h <= std::min(maxSide, gh); h++)
@@ -170,12 +118,13 @@ std::vector<Tile> layoutAdaptive(const Context& c) {
             float a = w * cw / (h * ch);
             if (a > 2.05f || a < 1 / 2.05f) continue;
             aspects.push_back(a);
-            for (int y = 0; y + h <= gh; y++)
-                for (int x = 0; x + w <= gw; x++) leaves.push_back({x, y, w, h, 0, 0, {1e9f, 1e9f, 1e9f}, {}});
+            for (int x = 0; x + w <= gw; x++)
+                for (int y = 0; y + h <= gh; y++) leaves.push_back({x, y, w, h, 0});
         }
     AspectClasses classes(aspects);
     for (auto& l : leaves) l.cls = classes.of(l.w * cw / (l.h * ch));
     std::stable_sort(leaves.begin(), leaves.end(), [](const Leaf& a, const Leaf& b) { return a.cls < b.cls; });
+    const int nLeaves = (int)leaves.size();
 
     // Detail inside a tile that its descriptor can't express, i.e. detail a photo won't reproduce.
     const Image::Plane& P = c.target.y[std::min(1, c.target.levels - 1)];
@@ -189,11 +138,20 @@ std::vector<Tile> layoutAdaptive(const Context& c) {
             s1[i] = s1[i - P.w - 1] + a; s2[i] = s2[i - P.w - 1] + b;
         }
     }
-    parallelFor((int)leaves.size(), 256, [&](int b, int e, int) {
-        for (int i = b; i < e; i++) {
-            Leaf& l = leaves[i];
-            float captured;
-            l.d = describeTile(c, {(l.x + l.w / 2.f) * cw, (l.y + l.h / 2.f) * ch, l.w * cw, l.h * ch, 0, {}, 0}, &captured);
+    const int unit = 16;  // raster pixels
+    Raster raster;
+    raster.resize(gw * unit, gh * unit);
+    sampleGrid(c.target, W / 2, H / 2, W, 0, 0, H, raster.w, raster.h, raster.y.data(), raster.cb.data(), raster.cr.data());
+    std::vector<Query> queries(nLeaves);
+    std::vector<float> unseen(nLeaves);
+    parallelFor(nLeaves, 512, [&](int b, int e, int) {
+        Projector p;
+        for (int i = b, x = -1, w = 0; i < e; i++) {
+            const Leaf& l = leaves[i];
+            if (l.x != x || l.w != w) p.rows(raster, (x = l.x) * unit, (w = l.w) * unit, 0, raster.h);
+            Desc d;
+            p.describe(l.y * unit, l.h * unit, c.coder, d);
+            queries[i] = Query(d);
             int x0 = l.x * P.w / gw, x1 = std::max(x0 + 1, (l.x + l.w) * P.w / gw);
             int y0 = l.y * P.h / gh, y1 = std::max(y0 + 1, (l.y + l.h) * P.h / gh);
             auto sum = [&](const std::vector<double>& s) {
@@ -201,106 +159,109 @@ std::vector<Tile> layoutAdaptive(const Context& c) {
                 return s[y1 * k + x1] - s[y0 * k + x1] - s[y1 * k + x0] + s[y0 * k + x0];
             };
             double n = (double)(x1 - x0) * (y1 - y0), m = sum(s1) / n;
-            l.energy = std::max(0.f, (float)(sum(s2) / n - m * m) - captured);
+            unseen[i] = std::max(0.f, (float)(sum(s2) / n - m * m) - d.energy);
         }
     });
 
-    const ScanMetric metric(c.s, c.weights);
-    const int nLeaves = (int)leaves.size();
+    const Metric metric(c.s, c.coder);
     // For big libraries a spread-out sample is enough to judge how well a shape can be matched.
     std::vector<int> photos = c.photos;
-    size_t cap = 2500;
+    const size_t cap = 250;
     if (photos.size() > cap) {
-        std::vector<int> t;
-        for (size_t i = 0; i < cap; i++) t.push_back(photos[i * photos.size() / cap]);
-        photos.swap(t);
+        for (size_t i = 0; i < cap; i++) photos[i] = photos[i * photos.size() / cap];
+        photos.resize(cap);
     }
-    std::vector<std::vector<float>> top(workerCount());
-    bool ok = parallelFor((int)photos.size(), 16, [&](int b, int e, int tid) {
-        std::vector<float>& mine = top[tid];
-        if (mine.empty()) mine.assign((size_t)nLeaves * 3, 1e9f);
-        std::vector<std::vector<Desc>> descs(classes.aspects.size() * (size_t)(e - b));
-        std::vector<Xform> xs;
-        size_t nc = classes.aspects.size();
-        for (int p = b; p < e; p++) {
-            Image im = c.store.image(photos[p]);
-            if (!im.w) continue;
-            for (size_t k = 0; k < nc; k++) {
-                enumeratePlacements(im.w, im.h, classes.aspects[k], 0, c.s.zoom, false, xs);
-                auto& out = descs[k * (e - b) + (p - b)];
-                for (auto& x : xs) {
-                    out.push_back(describePhoto(c, im, x, classes.aspects[k]));
-                    if (c.s.mirror) { Desc m; mirrorDesc(out.back(), m); out.push_back(m); }
-                }
-            }
+    // All their crops per shape, in order of brightness.
+    struct Pool { Shots shots; std::vector<int> photo; };
+    const int nc = (int)classes.aspects.size();
+    std::vector<Pool> pools(nc);
+    parallelFor(nc, 1, [&](int k, int, int) {
+        PhotoScanner scanner(c.s, c.coder, false);
+        Shots all, one;
+        std::vector<int> photo;
+        for (int p : photos) {
+            if (!scanner.load(c.store.image(p))) continue;
+            scanner.shots(classes.aspects[k], false, one);
+            for (int i = 0; i < one.n; i++) { all.add(one, i); photo.push_back(p); }
         }
-        for (int i = 0; i < nLeaves; i++) {
-            const Leaf& l = leaves[i];
-            float* t = &mine[(size_t)i * 3];
-            for (int p = 0; p < e - b; p++) {
-                float best = t[2];
-                for (const Desc& d : descs[l.cls * (size_t)(e - b) + p]) {
-                    float dc = metric.dc(l.d.dc, d.dc);
-                    if (dc < best) best = std::min(best, metric.full(l.d, d, dc));
-                }
-                if (best < t[2]) {
-                    if (best < t[1]) { t[2] = t[1]; if (best < t[0]) { t[1] = t[0]; t[0] = best; } else t[1] = best; }
-                    else t[2] = best;
-                }
-            }
+        std::vector<int> order(all.n);
+        std::iota(order.begin(), order.end(), 0);
+        auto y = [&](int i) { return all.blocks[i / 8].y[i % 8]; };
+        std::sort(order.begin(), order.end(), [&](int a, int b) { return y(a) < y(b) || (y(a) == y(b) && a < b); });
+        for (int i : order) { pools[k].shots.add(all, i); pools[k].photo.push_back(photo[i]); }
+    });
+    std::vector<float> match(nLeaves);
+    bool ok = parallelFor(nLeaves, 128, [&](int from, int to, int) {
+        for (int i = from; i < to; i++) {
+            const Query& q = queries[i];
+            const Pool& pool = pools[leaves[i].cls];
+            // The three best photos, each with its best crop.
+            float cost[3] = {1e9f, 1e9f, 1e9f}, limit = 1e9f;
+            int photo[3] = {-1, -1, -1};
+            auto found = [&](int shot, bool, float v) {
+                const int p = pool.photo[shot];
+                int k = p == photo[0] ? 0 : p == photo[1] ? 1 : 2;
+                if (v >= cost[k]) return;
+                for (; k > 0 && v < cost[k - 1]; k--) { cost[k] = cost[k - 1]; photo[k] = photo[k - 1]; }
+                cost[k] = v; photo[k] = p;
+                limit = cost[2];
+            };
+            // Starts at the same brightness and stops where brightness alone costs too much.
+            const auto& blocks = pool.shots.blocks;
+            const int count = (pool.shots.n + 7) / 8;
+            auto hopeless = [&](float y) { float d = std::max(0.f, std::fabs(y - q.y) - metric.rangeY); return metric.wY * d * d > limit; };
+            int start = 0;
+            for (int step = count; step > 0; step /= 2) while (start + step < count && blocks[start + step].y[0] <= q.y) start += step;
+            for (int b = start; b < count && (blocks[b].y[0] <= q.y || !hopeless(blocks[b].y[0])); b++) metric.block(q, pool.shots, b, limit, found);
+            for (int b = start - 1; b >= 0 && (blocks[b].y[7] >= q.y || !hopeless(blocks[b].y[7])); b--) metric.block(q, pool.shots, b, limit, found);
+            // small libraries can have fewer than three usable photos
+            const int n = photo[2] >= 0 ? 3 : photo[1] >= 0 ? 2 : 1;
+            match[i] = (cost[0] + (n > 1 ? cost[1] : 0) + (n > 2 ? cost[2] : 0)) / (float)n;
         }
     }, [&](float f) { return c.progress("Planning the layout", f * .85f); });
     if (!ok) return {};
 
-    // cost[] is indexed by width, height and position
+    // Costs are indexed by width and column, then height and row.
     std::vector<int> xBase(gw + 2), yBase(gh + 2);
     for (int w = 1; w <= gw; w++) xBase[w + 1] = xBase[w] + gw - w + 1;
     for (int h = 1; h <= gh; h++) yBase[h + 1] = yBase[h] + gh - h + 1;
     const size_t ny = yBase[gh + 1], total = (size_t)xBase[gw + 1] * ny;
     auto at = [&](int x, int y, int w, int h) { return (size_t)(xBase[w] + x) * ny + yBase[h] + y; };
-    std::vector<float> leafCost(total, 1e30f);
+    std::vector<float> leafCost(total, 1e30f), weight((size_t)gw * gh);
+    for (int y = 0; y < gh; y++) for (int x = 0; x < gw; x++) weight[y * gw + x] = importance(c, (x + .5f) * cw, (y + .5f) * ch);
     double sum = 0;
     for (int i = 0; i < nLeaves; i++) {
-        float v[3] = {1e9f, 1e9f, 1e9f};
-        for (auto& m : top) {
-            if (m.empty()) continue;
-            for (int k = 0; k < 3; k++) {
-                float x = m[(size_t)i * 3 + k];
-                for (float& q : v) if (x < q) std::swap(x, q);
-            }
-        }
         const Leaf& l = leaves[i];
-        // small libraries can have fewer than three usable matches
-        float m = v[2] < 1e8f ? (v[0] + v[1] + v[2]) / 3 : v[1] < 1e8f ? (v[0] + v[1]) / 2 : v[0];
-        float cost = (m + l.energy * (.7f + .6f * c.s.lines)) * l.w * l.h;
-        float weight = 0;  // averaged over the units covered
-        for (int y = l.y; y < l.y + l.h; y++)
-            for (int x = l.x; x < l.x + l.w; x++) weight += importance(c, (x + .5f) * cw, (y + .5f) * ch);
-        cost *= weight / (l.w * l.h);
+        float area = 0;  // weighted by importance
+        for (int y = l.y; y < l.y + l.h; y++) for (int x = l.x; x < l.x + l.w; x++) area += weight[y * gw + x];
+        float cost = (match[i] + unseen[i]) * area;
         leafCost[at(l.x, l.y, l.w, l.h)] = cost;
         sum += cost / (l.w * l.h);
     }
 
     auto solve = [&](float price, std::vector<int16_t>& cut) {
         std::vector<float> cost(total);
-        cut.assign(total, 0);
+        std::vector<int> how(gh);
+        cut.resize(total);
         for (int w = 1; w <= gw; w++)
             for (int h = 1; h <= gh; h++)
-                for (int x = 0; x + w <= gw; x++)
-                    for (int y = 0; y + h <= gh; y++) {
-                        size_t i = at(x, y, w, h);
-                        float best = leafCost[i] < 1e29f ? leafCost[i] + price : 1e30f;
-                        int16_t how = 0;
-                        for (int k = 1; k < w; k++) {
-                            float v = cost[at(x, y, k, h)] + cost[at(x + k, y, w - k, h)];
-                            if (v < best) { best = v; how = (int16_t)k; }
+                for (int x = 0; x + w <= gw; x++) {
+                    const int n = gh - h + 1;  // all rows at once
+                    const size_t i = at(x, 0, w, h);
+                    float* __restrict best = &cost[i];
+                    int* __restrict which = how.data();
+                    for (int y = 0; y < n; y++) { best[y] = leafCost[i + y] + price; which[y] = 0; }
+                    auto split = [&](const float* a, const float* b, int k) {
+                        for (int y = 0; y < n; y++) {
+                            float v = a[y] + b[y];
+                            which[y] = v < best[y] ? k : which[y];
+                            best[y] = v < best[y] ? v : best[y];
                         }
-                        for (int k = 1; k < h; k++) {
-                            float v = cost[at(x, y, w, k)] + cost[at(x, y + k, w, h - k)];
-                            if (v < best) { best = v; how = (int16_t)-k; }
-                        }
-                        cost[i] = best; cut[i] = how;
-                    }
+                    };
+                    for (int k = 1; k < w; k++) split(&cost[at(x, 0, k, h)], &cost[at(x + k, 0, w - k, h)], k);
+                    for (int k = 1; k < h; k++) split(&cost[at(x, 0, w, k)], &cost[at(x, k, w, h - k)], -k);
+                    for (int y = 0; y < n; y++) cut[i + y] = (int16_t)which[y];
+                }
     };
     auto collect = [&](const std::vector<int16_t>& cut) {
         std::vector<Tile> r;

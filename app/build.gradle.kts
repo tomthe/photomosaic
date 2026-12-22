@@ -50,8 +50,8 @@ android {
         unitTests.isIncludeAndroidResources = true
         unitTests.all {
             it.maxHeapSize = "2g"
-            it.maxParallelForks = 2
-            // Host build of the engine, see tools/build_host_jni.sh
+            it.maxParallelForks = 3
+            // Host build of the engine, see tools/build.sh
             it.systemProperty("java.library.path", rootProject.file("tools/build").path)
             it.systemProperty("robolectric.graphicsMode", "NATIVE")
             it.systemProperty("photos.dir", System.getenv("MOSAIC_PHOTOS") ?: "")

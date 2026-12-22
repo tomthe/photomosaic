@@ -3,6 +3,8 @@ package io.github.tomthe.photomosaic
 import android.graphics.Bitmap
 import android.os.Looper
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
@@ -10,6 +12,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.work.testing.WorkManagerTestInitHelper
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.ExternalResource
@@ -81,7 +84,17 @@ class ScreensTest {
         rule.runOnUiThread { vm.focus = emptyList(); vm.settings = MosaicSettings(tiles = 60) }
         rule.onNodeWithContentDescription("Picture, tap important areas").performTouchInput { click(center) }
         until(5_000) { vm.focus.size == 1 }
+        fun previewReady() = until(60_000) { vm.preview?.photos == 300 && !vm.previewing && vm.previewNote == null }
+        previewReady()
         shot("4_setup")
+        val first = vm.preview!!
+        rule.onNodeWithContentDescription("Tiles").performSemanticsAction(SemanticsActions.SetProgress) { it(30f) }
+        until(5_000) { vm.settings.tiles == 30 }
+        until(60_000) { vm.preview !== first && !vm.previewing }
+        assertTrue(vm.preview!!.result.tiles.size in 25..35)
+        rule.runOnUiThread { vm.settings = vm.settings.copy(tiles = 60) }
+        until(60_000) { !vm.previewing && vm.preview!!.result.tiles.size in 50..70 }
+        val promised = vm.preview!!.result
         rule.onNodeWithText("Allow mirrored photos").performScrollTo()
         shot("5_setup_lower")
         rule.onNodeWithText("Add to queue").performClick()
@@ -91,11 +104,13 @@ class ScreensTest {
             vm.projects[id]!!.status in listOf(Status.DONE, Status.FAILED)
         }
         assertEquals(vm.projects[id]!!.error, Status.DONE, vm.projects[id]!!.status)
+        assertEquals(promised, vm.projects.result(id))
         shot("6_home")
 
         rule.onNodeWithText("tiles, adaptive", substring = true).performClick()
         until(20_000) { rule.onAllNodesWithContentDescription("Mosaic").fetchSemanticsNodes().isNotEmpty() && vm.screen == Screen.Result(id) }
         shot("7_result")
+        until(20_000) { rule.onNodeWithText("100 %").fetchSemanticsNode().config.contains(SemanticsProperties.Disabled).not() }
         rule.onNodeWithContentDescription("Mosaic").performTouchInput { click(center) }
         until(10_000) { rule.onAllNodesWithContentDescription("Candidate 3").fetchSemanticsNodes().isNotEmpty() }
         val revision = vm.projects[id]!!.revision

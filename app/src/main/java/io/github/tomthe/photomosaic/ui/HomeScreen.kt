@@ -13,6 +13,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.Close
@@ -108,12 +109,12 @@ private fun ProjectCard(vm: MainViewModel, p: Project, progress: JobProgress?) {
     val preview by produceState<Bitmap?>(null, p.id, p.revision) {
         value = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(vm.projects.preview(p.id).path) }
     }
-    Card(Modifier.clickable(p.status == Status.DONE) { vm.open(Screen.Result(p.id)) }) {
+    Card(Modifier.clickable(p.tileCount > 0) { vm.open(Screen.Result(p.id)) }) {
         Box(Modifier.fillMaxWidth().aspectRatio(1f).background(MaterialTheme.colorScheme.surfaceVariant)) {
-            preview?.let { Image(it.asImageBitmap(), "Mosaic", Modifier.fillMaxSize(), contentScale = ContentScale.Crop, alpha = if (p.status == Status.DONE) 1f else .35f) }
-            if (p.status == Status.RUNNING) {
-                if (progress == null) CircularProgressIndicator(Modifier.align(Alignment.Center))
-                else CircularProgressIndicator({ progress.fraction }, Modifier.align(Alignment.Center))
+            preview?.let { Image(it.asImageBitmap(), "Mosaic", Modifier.fillMaxSize(), contentScale = ContentScale.Crop, alpha = if (p.tileCount > 0) 1f else .35f) }
+            if (p.status == Status.RUNNING) Box(Modifier.align(Alignment.Center).background(Color.Black.copy(alpha = .45f), CircleShape).padding(8.dp)) {
+                if (progress == null) CircularProgressIndicator(color = Color.White)
+                else CircularProgressIndicator({ progress.fraction }, color = Color.White, trackColor = Color.Transparent)
             }
             if (p.status != Status.DONE) IconButton({ vm.delete(p) }, Modifier.align(Alignment.TopEnd).padding(4.dp).background(Color.Black.copy(alpha = .45f), MaterialTheme.shapes.extraLarge)) {
                 Icon(Icons.Default.Close, "Remove", tint = Color.White)

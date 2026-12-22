@@ -25,7 +25,7 @@ import java.io.File
 import kotlin.random.Random
 
 /** Stands in for MediaStore: real photos from $MOSAIC_PHOTOS if set, otherwise generated pictures. */
-class FakeGallery(private val files: List<File>) : ContentProvider() {
+class FakeGallery(private var files: List<File>) : ContentProvider() {
     override fun onCreate() = true
     override fun query(uri: Uri, projection: Array<String>?, s: String?, a: Array<String>?, o: String?): Cursor {
         val c = MatrixCursor(projection!!)
@@ -50,6 +50,11 @@ class FakeGallery(private val files: List<File>) : ContentProvider() {
     override fun update(uri: Uri, v: ContentValues?, s: String?, a: Array<String>?) = 0
 
     companion object {
+        private lateinit var installed: FakeGallery
+
+        /** Leaves a single photo in the gallery. */
+        fun replace(photo: File) { installed.files = listOf(photo) }
+
         fun install(count: Int) {
             val app = ApplicationProvider.getApplicationContext<Application>()
             shadowOf(app).grantPermissions(Manifest.permission.READ_MEDIA_IMAGES)
@@ -57,9 +62,8 @@ class FakeGallery(private val files: List<File>) : ContentProvider() {
             val files = if (dir.isNotEmpty()) File(dir).listFiles()!!.sorted().take(count) else generate(app, count)
             // Robolectric's native graphics must be initialised by one thread before several use them.
             Library.pixels(Library.decode(ImageDecoder.createSource(files[0]), 64))
-            ShadowContentResolver.registerProviderInternal(
-                "media", FakeGallery(files).apply { attachInfo(app, ProviderInfo().apply { authority = "media" }) },
-            )
+            installed = FakeGallery(files).apply { attachInfo(app, ProviderInfo().apply { authority = "media" }) }
+            ShadowContentResolver.registerProviderInternal("media", installed)
         }
 
         private fun generate(app: Application, count: Int): List<File> {

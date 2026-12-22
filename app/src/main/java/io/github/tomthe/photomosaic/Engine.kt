@@ -1,9 +1,10 @@
 package io.github.tomthe.photomosaic
 
 import android.content.Context
+import android.graphics.Bitmap
 import java.io.File
 
-/** Thin wrapper around the native matching engine and its thumbnail index. */
+/** Thin wrapper around the native matching engine and its thumbnail index. Everything may run in parallel. */
 object Engine {
     fun interface ProgressListener {
         /** Return false to cancel. */
@@ -21,12 +22,41 @@ object Engine {
         return handle
     }
 
+    /** Chooses the photos for a mosaic; null if [go] returned false. */
+    fun match(
+        context: Context, target: Bitmap, settings: MosaicSettings, focus: List<FocusSpot>, photos: List<Photo>, go: ProgressListener,
+    ): MosaicResult? {
+        val allowed = Library.select(photos, settings)
+        check(allowed.isNotEmpty()) { "No photos match the chosen albums and age" }
+        val text = generate(
+            handle(context), Library.pixels(target), target.width, target.height, settings.engineParams(),
+            focus.flatMap { listOf(it.x, it.y, it.r) }.toFloatArray(), LongArray(allowed.size) { allowed[it].id }, go,
+        ) ?: return null
+        check(!text.startsWith("!")) { text.drop(1) }
+        return json.decodeFromString<MosaicResult>(text)
+    }
+
     private external fun open(path: String): Long
     external fun add(handle: Long, id: Long, mtime: Long, pixels: IntArray?, width: Int, height: Int): Boolean
     external fun entries(handle: Long): LongArray
     external fun retain(handle: Long, ids: LongArray)
-    external fun generate(
+    private external fun generate(
         handle: Long, pixels: IntArray, width: Int, height: Int, params: FloatArray, focus: FloatArray,
         allowed: LongArray, listener: ProgressListener,
     ): String?
+
+    /**
+     * Adds a tile (see [ResultTile.pack]) to a part of the mosaic: [out] holds [width] x [height] pixels, the first
+     * one is at ([left], [top]) of a mosaic that is [scale] pixels wide. Colours in [out] are premultiplied.
+     */
+    external fun draw(
+        out: IntArray, left: Int, top: Int, width: Int, height: Int, scale: Float, tile: FloatArray, overlap: Boolean,
+        photo: IntArray?, photoWidth: Int, photoHeight: Int,
+    )
+
+    /** The same with the small version of photo [id] in the index. */
+    external fun sketch(
+        handle: Long, out: IntArray, left: Int, top: Int, width: Int, height: Int, scale: Float, tile: FloatArray,
+        overlap: Boolean, id: Long,
+    )
 }

@@ -28,9 +28,9 @@ def index(folder, work):
     if os.path.exists(work + "/store.bin"): os.remove(work + "/store.bin")
     subprocess.run([CLI, "index", work + "/store.bin", work + "/raw.bin"], check=True); os.remove(work + "/raw.bin")
 
-def draw(canvas, tile, cand, files, W):
+def draw(canvas, tile, cand, files, W, size=700):
     """Same maths as the app's renderer."""
-    im = load(files[cand["id"]], 700); pw, ph = im.size
+    im = load(files[cand["id"]], size); pw, ph = im.size
     tw, th = tile["w"] * W, tile["h"] * W
     k = cand["s"] * pw / tw  # photo pixels per output pixel
     c, s, m = math.cos(cand["t"]), math.sin(cand["t"]), -1 if cand["m"] else 1
@@ -47,8 +47,13 @@ def draw(canvas, tile, cand, files, W):
     off = A @ np.array([x0 - tile["cx"] * W, y0 - tile["cy"] * W]) + [cand["x"] * pw, cand["y"] * ph]
     out = im.transform((x1 - x0, y1 - y0), Image.AFFINE, (*A[0], off[0], *A[1], off[1]), Image.BICUBIC)
     a = np.asarray(out, dtype=np.float32); y = a @ np.array([.299, .587, .114], np.float32)
-    add = (cand["g"] - 1) * (y - cand["my"]) + cand["dy"]
-    a = a + np.stack([add + 1.402 * cand["dr"], add - .344136 * cand["db"] - .714136 * cand["dr"], add + 1.772 * cand["db"]], -1)
+    # position in the tile from -1 to 1
+    px, py = np.meshgrid(np.arange(x0, x1) + .5 - tile["cx"] * W, np.arange(y0, y1) + .5 - tile["cy"] * W)
+    u, v = (ca * px + sa * py) * 2 / tw, (ca * py - sa * px) * 2 / th
+    sl = cand.get("sl", [0] * 6)
+    add = (cand["g"] - 1) * (y - cand["my"]) + cand["dy"] + sl[0] * u + sl[1] * v
+    cb, cr = cand["db"] + sl[2] * u + sl[3] * v, cand["dr"] + sl[4] * u + sl[5] * v
+    a = a + np.stack([add + 1.402 * cr, add - .344136 * cb - .714136 * cr, add + 1.772 * cb], -1)
     mask = Image.new("L", (4 * (x1 - x0), 4 * (y1 - y0)))
     ImageDraw.Draw(mask).polygon([((px - x0) * 4, (py - y0) * 4) for px, py in poly], fill=255)
     canvas.paste(Image.fromarray(a.clip(0, 255).astype(np.uint8)), (x0, y0), mask.resize((x1 - x0, y1 - y0), Image.BOX))

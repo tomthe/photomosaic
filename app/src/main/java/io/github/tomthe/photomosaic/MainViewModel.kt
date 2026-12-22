@@ -4,7 +4,6 @@ import android.app.Application
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.PointF
 import android.graphics.RectF
 import android.media.FaceDetector
@@ -13,9 +12,18 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
@@ -44,6 +52,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var target by mutableStateOf<Bitmap?>(null)
         private set
     var focus by mutableStateOf<List<FocusSpot>>(emptyList())
+
+    /** The mosaic as it would become with the current settings, see [keepPreview]. */
+    var preview by mutableStateOf<Preview?>(null)
+        private set
+    var previewing by mutableStateOf(false)
+        private set
+    /** Why there is no complete preview. */
+    var previewNote by mutableStateOf<String?>(null)
+        private set
+    private data class Wish(val target: Bitmap?, val settings: MosaicSettings, val focus: List<FocusSpot>, val photos: List<Photo>)
+    private var previewOf: Wish? = null
+    private val wish get() = Wish(target, settings, focus, photos)
+
     private val prefs = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
     var settings by mutableStateOf(
         prefs.getString("last", null)?.let { runCatching { json.decodeFromString<MosaicSettings>(it) }.getOrNull() } ?: MosaicSettings(),
@@ -65,8 +86,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun pick(uri: Uri) = viewModelScope.launch {
-        val b = withContext(Dispatchers.IO) { runCatching { Library.decode(getApplication(), uri, 2048) } }
-        b.onSuccess { source = opaque(it); open(Screen.Crop) }.onFailure { message = "This picture can't be opened" }
+        val b = withContext(Dispatchers.IO) { runCatching { Library.decode(Library.source(getApplication(), uri), 2048) } }
+        b.onSuccess { source = it; open(Screen.Crop) }.onFailure { message = "This picture can't be opened" }
     }
 
     fun useCrop(r: RectF) {
@@ -86,18 +107,52 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         target = b
         focus = faces
+        preview = null
         open(Screen.Setup)
+    }
+
+    /** Matches again after every change of the settings for as long as the settings screen is open. */
+    suspend fun keepPreview() {
+        val app = getApplication<App>()
+        combine(snapshotFlow { wish }, Library.index.map { it.running }) { w, indexing -> w to indexing }.distinctUntilChanged().collectLatest { (w, _) ->
+            previewOf = null
+            val target = w.target
+            if (target == null || w.photos.isEmpty()) return@collectLatest
+            previewing = true
+            try {
+                delay(120)  // while a slider is moving
+                val complete = withContext(Dispatchers.Default) {
+                    val complete = Library.outdated(app, w.photos).isEmpty()
+                    val began = System.nanoTime()
+                    val result = Engine.match(app, target, w.settings, w.focus, w.photos) { _, _ -> isActive }
+                    ensureActive()
+                    val millis = (System.nanoTime() - began) / 1_000_000
+                    val p = Preview(result!!, Renderer(app).sketch(result, SKETCH), Library.select(w.photos, w.settings).size, millis)
+                    withContext(Dispatchers.Main) { preview = p }
+                    complete
+                }
+                previewNote = if (complete) null else "Made from the photos indexed so far"
+                if (complete) previewOf = w
+            } catch (e: CancellationException) {  // is an IllegalStateException, too
+                throw e
+            } catch (e: IllegalStateException) {
+                preview = null
+                previewNote = e.message
+            } finally {
+                previewing = false
+            }
+        }
     }
 
     fun enqueue() {
         val t = target ?: return
         prefs.edit().putString("last", json.encodeToString(MosaicSettings.serializer(), settings)).apply()
         val (s, f) = settings to focus
+        val ready = preview.takeIf { previewOf == wish }
         viewModelScope.launch {
-            withContext(Dispatchers.IO) { projects.create(t, s, f) }
+            withContext(Dispatchers.IO) { projects.create(t, s, f, ready) }
             MosaicWorker.start(getApplication())
         }
-        message = "Added to the queue"
         home()
     }
 
@@ -106,6 +161,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         target = withContext(Dispatchers.IO) { android.graphics.BitmapFactory.decodeFile(projects.target(p.id).path) } ?: return@launch
         settings = p.settings
         focus = p.focus
+        preview = null
         open(Screen.Setup)
     }
 
@@ -123,10 +179,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         /** Longest side of the picture the engine works on. */
         const val TARGET_SIZE = 1200f
 
-        fun opaque(b: Bitmap): Bitmap = if (!b.hasAlpha()) b else
-            Bitmap.createBitmap(b.width, b.height, Bitmap.Config.ARGB_8888).also {
-                Canvas(it).apply { drawColor(Color.WHITE); drawBitmap(b, 0f, 0f, null) }
-            }
+        /** Width of sketches. */
+        const val SKETCH = 1000
 
         fun findFaces(b: Bitmap): List<FocusSpot> = runCatching {
             // The detector needs RGB_565 and an even width.

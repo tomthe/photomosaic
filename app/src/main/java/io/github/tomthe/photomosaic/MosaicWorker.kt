@@ -52,32 +52,32 @@ class MosaicWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         projects.update(p.id) { it.copy(status = Status.RUNNING, error = null) }
         try {
             notified = 0
-            report(p, "Matching photos", 0f)
-            val target = checkNotNull(BitmapFactory.decodeFile(projects.target(p.id).path)) { "The picture is missing" }
-            val allowed = Library.select(photos, p.settings)
-            check(allowed.isNotEmpty()) { "No photos match the chosen albums and age" }
-            val text = Engine.generate(
-                Engine.handle(app), Library.pixels(target), target.width, target.height, p.settings.engineParams(),
-                p.focus.flatMap { listOf(it.x, it.y, it.r) }.toFloatArray(), LongArray(allowed.size) { allowed[it].id },
-            ) { stage, f ->
-                projects.progress.value = mapOf(p.id to JobProgress(stage, f))
-                !isStopped && !projects.isCancelled(p.id)
-            }
-            if (text == null) {
-                if (isStopped) throw CancellationException("stopped")
-                return  // deleted while running
-            }
-            check(!text.startsWith("!")) { text.drop(1) }
-            val result = json.decodeFromString<MosaicResult>(text)
             val renderer = Renderer(app)
-            val out = renderer.createBitmap(p.aspect)
-            renderer.draw(result, out) {
+            // Already there if the settings screen has done it, or if drawing was interrupted.
+            var result = projects.result(p.id)
+            if (result == null) {
+                report(p, "Matching photos", 0f)
+                val target = checkNotNull(BitmapFactory.decodeFile(projects.target(p.id).path)) { "The picture is missing" }
+                val began = System.nanoTime()
+                result = Engine.match(app, target, p.settings, p.focus, photos) { stage, f ->
+                    projects.progress.value = mapOf(p.id to JobProgress(stage, f))
+                    !isStopped && !projects.isCancelled(p.id)
+                }
+                if (result == null) {
+                    if (isStopped) throw CancellationException("stopped")
+                    return  // deleted while running
+                }
+                val millis = (System.nanoTime() - began) / 1_000_000
+                projects.saveMatch(p.id, Preview(result, renderer.sketch(result, MainViewModel.SKETCH), Library.select(photos, p.settings).size, millis))
+            }
+            val began = System.nanoTime()
+            val picture = renderer.draw(result) {
                 report(p, "Drawing", it)
                 if (projects.isCancelled(p.id)) throw Deleted()
             }
-            projects.saveResult(p.id, result)
-            projects.saveMosaic(p.id, out)
-            projects.update(p.id) { it.copy(status = Status.DONE, tileCount = result.tiles.size, revision = it.revision + 1) }
+            projects.saveMosaic(p.id, picture)
+            val millis = (System.nanoTime() - began) / 1_000_000
+            projects.update(p.id) { it.copy(status = Status.DONE, tileCount = result.tiles.size, revision = it.revision + 1, drawMillis = millis) }
         } catch (_: Deleted) {
         } catch (e: CancellationException) {
             projects.update(p.id) { it.copy(status = Status.QUEUED) }

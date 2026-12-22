@@ -2,111 +2,125 @@ package io.github.tomthe.photomosaic
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapShader
-import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
-import android.graphics.ColorMatrix
-import android.graphics.ColorMatrixColorFilter
-import android.graphics.Matrix
-import android.graphics.Paint
+import android.graphics.Color
 import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
-import android.graphics.Shader
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.withContext
 import kotlin.math.ceil
 import kotlin.math.floor
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 const val OUTPUT_PIXELS = 10_000_000
 
-/** Draws a result from the original photos. [load] returns a photo with the given longest side, or null. */
-class Renderer(private val load: (id: Long, size: Int) -> Bitmap?) {
-    constructor(context: Context) : this({ id, size ->
-        try { Library.decode(context, Library.uri(id), size) } catch (e: Exception) { null }
-    })
+/** Draws mosaics: a sketch from the index within milliseconds, the finished picture from the original photos. */
+class Renderer(private val context: Context) {
+    /** Part of a mosaic that is [scale] pixels wide in total. */
+    private class Area(val left: Int, val top: Int, val width: Int, val height: Int, val scale: Float) {
+        val pixels = IntArray(width * height)
 
-    fun createBitmap(aspect: Float, pixels: Int = OUTPUT_PIXELS): Bitmap {
-        val w = sqrt(pixels * aspect).roundToInt().coerceAtLeast(1)
-        return Bitmap.createBitmap(w, (w / aspect).roundToInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
-    }
-
-    /** Draws the tiles touching [region] (default: all) in order; photos are decoded in parallel. */
-    suspend fun draw(result: MosaicResult, out: Bitmap, region: RectF? = null, onProgress: suspend (Float) -> Unit = {}) =
-        coroutineScope {
-            val w = out.width.toFloat()
-            val canvas = Canvas(out)
-            region?.let {
-                canvas.clipRect(Rect(floor(it.left).toInt(), floor(it.top).toInt(), ceil(it.right).toInt(), ceil(it.bottom).toInt()))
+        /** Tiles leave out nothing of a whole mosaic, but around a single one the bitmap is transparent. */
+        fun toBitmap(single: Boolean = false): Bitmap {
+            for (i in pixels.indices) {
+                val p = pixels[i]
+                val a = p ushr 24
+                if (!single) pixels[i] = p or (255 shl 24)
+                else if (a in 1..254) pixels[i] = Color.argb(a, unmultiplied(p shr 16, a), unmultiplied(p shr 8, a), unmultiplied(p, a))
             }
-            val reach = 3 * SHADOW * w
-            val tiles = result.tiles.filter { region == null || RectF.intersects(bounds(it, w).apply { inset(-reach, -reach) }, region) }
-            val parallel = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
-            val pending = ArrayDeque<Pair<ResultTile, Deferred<Bitmap?>>>()
-            var next = 0
-            var done = 0
-            while (done < tiles.size) {
-                while (next < tiles.size && pending.size < parallel) {
-                    val t = tiles[next++]
-                    pending += t to async(Dispatchers.IO) { photo(t.chosen, t.w * w) }
-                }
-                val (tile, bitmap) = pending.removeFirst()
-                val b = bitmap.await()
-                withContext(Dispatchers.Default) { drawTile(canvas, tile, tile.chosen, b, w) }
-                b?.recycle()
-                onProgress(++done / tiles.size.toFloat())
+            return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
+                it.setPixels(pixels, 0, width, 0, 0, width, height)
+                if (!single) it.setHasAlpha(false)
             }
         }
 
-    /** Loads just enough pixels for a tile that is [tileWidth] pixels wide. */
-    private fun photo(p: Placement, tileWidth: Float): Bitmap? {
-        // The crop spans the fraction s of the width. Portrait photos are longer than wide, hence the margin.
-        val size = ceil(tileWidth / p.s * 1.4f).toInt().coerceIn(64, 4096)
-        return load(p.id, size)
+        private fun unmultiplied(p: Int, alpha: Int) = ((p and 255) * 255 / alpha).coerceAtMost(255)
     }
 
-    fun drawTile(canvas: Canvas, tile: ResultTile, p: Placement, photo: Bitmap?, w: Float) {
-        val path = path(tile, w)
-        if (tile.a != 0f) {  // only collage photos are tilted themselves; the shadow makes them lie on top of each other
-            canvas.drawPath(path, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = 0x70000000
-                maskFilter = BlurMaskFilter((SHADOW * w).coerceAtLeast(.5f), BlurMaskFilter.Blur.NORMAL)
-            })
-        }
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
-        // Tiles bleed into each other a little, otherwise antialiasing leaves hairline gaps.
-        paint.style = Paint.Style.FILL_AND_STROKE
-        paint.strokeWidth = 1.5f
-        if (photo == null) {
-            paint.color = 0xFF808080.toInt()  // the photo has been deleted since
-        } else {
-            paint.shader = BitmapShader(photo, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply { setLocalMatrix(matrix(tile, p, photo, w)) }
-            paint.colorFilter = ColorMatrixColorFilter(recolor(p))
-        }
-        canvas.drawPath(path, paint)
+    private fun canvas(aspect: Float, width: Int) = Area(0, 0, width, (width / aspect + .01f).toInt().coerceAtLeast(1), width.toFloat())
+
+    fun sketch(result: MosaicResult, width: Int): Bitmap {
+        val area = canvas(result.aspect, width)
+        result.tiles.forEach { sketch(area, it, it.chosen, result.overlapping) }
+        return area.toBitmap()
     }
 
-    /** The tile as it would look with candidate [p], for the swap list. */
-    fun preview(tile: ResultTile, p: Placement, size: Int): Bitmap? {
+    private fun sketch(a: Area, tile: ResultTile, p: Placement, overlap: Boolean) =
+        Engine.sketch(Engine.handle(context), a.pixels, a.left, a.top, a.width, a.height, a.scale, tile.pack(p), overlap, p.id)
+
+    suspend fun draw(result: MosaicResult, pixels: Int = OUTPUT_PIXELS, onProgress: suspend (Float) -> Unit = {}): Bitmap {
+        val area = canvas(result.aspect, sqrt(pixels * result.aspect).roundToInt().coerceAtLeast(1))
+        draw(area, result.tiles, result.overlapping, onProgress)
+        return area.toBitmap()
+    }
+
+    /** Brings the surroundings of one tile in [mosaic] up to date after its photo has changed. */
+    suspend fun redraw(result: MosaicResult, tile: Int, mosaic: Bitmap) {
+        val w = mosaic.width.toFloat()
+        val b = bounds(result.tiles[tile], w)
+        val r = Rect(floor(b.left).toInt(), floor(b.top).toInt(), ceil(b.right).toInt(), ceil(b.bottom).toInt())
+        if (!r.intersect(0, 0, mosaic.width, mosaic.height)) return
+        val area = Area(r.left, r.top, r.width(), r.height(), w)
+        val near = RectF(r).apply { inset(-REACH * w - 2, -REACH * w - 2) }
+        draw(area, result.tiles.filter { RectF.intersects(bounds(it, w), near) }, result.overlapping) {}
+        Canvas(mosaic).drawBitmap(area.toBitmap(), r.left.toFloat(), r.top.toFloat(), null)
+    }
+
+    /** Draws tiles in order while the next photos are being decoded in parallel. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private suspend fun draw(area: Area, tiles: List<ResultTile>, overlap: Boolean, onProgress: suspend (Float) -> Unit) = coroutineScope {
+        val decoders = Dispatchers.IO.limitedParallelism(DECODERS)
+        val pending = ArrayDeque<Pair<ResultTile, Deferred<Bitmap?>>>()
+        var next = 0
+        var buffer: IntArray? = null
+        while (next < tiles.size || pending.isNotEmpty()) {
+            while (next < tiles.size && pending.size < 2 * DECODERS) {
+                val t = tiles[next++]
+                pending += t to async(decoders) { photo(t.chosen, t.w * area.scale) }
+            }
+            val (tile, photo) = pending.removeFirst()
+            buffer = draw(area, tile, tile.chosen, photo.await(), overlap, buffer)
+            onProgress((next - pending.size) / tiles.size.toFloat())
+        }
+    }
+
+    /** Returns the buffer it used for the photo so that the next photo can use it again. */
+    private fun draw(a: Area, tile: ResultTile, p: Placement, photo: Bitmap?, overlap: Boolean, buffer: IntArray? = null): IntArray? {
+        val b = photo?.run {
+            val size = width * height
+            (if (buffer != null && buffer.size >= size) buffer else IntArray(size)).also { getPixels(it, 0, width, 0, 0, width, height) }
+        }
+        Engine.draw(a.pixels, a.left, a.top, a.width, a.height, a.scale, tile.pack(p), overlap, b, photo?.width ?: 0, photo?.height ?: 0)
+        photo?.recycle()
+        return b ?: buffer
+    }
+
+    /** Loads just enough pixels for a tile that is [tileWidth] pixels wide, null if the photo is gone. */
+    private fun photo(p: Placement, tileWidth: Float): Bitmap? = try {
+        Library.decode(Library.source(context, Library.uri(p.id))) { w, h -> min(OVERSAMPLING * tileWidth / p.s / w, 4096f / max(w, h)) }
+    } catch (e: Exception) { null }
+
+    /** The tile with candidate [p] for the list of alternatives; [sharp] reads the original photo. */
+    fun preview(tile: ResultTile, p: Placement, size: Int, sharp: Boolean): Bitmap {
         val r = bounds(tile, 1f)
-        val k = size / maxOf(r.width(), r.height())
-        val photo = photo(p, tile.w * k) ?: return null
-        val b = Bitmap.createBitmap((r.width() * k).roundToInt().coerceAtLeast(1), (r.height() * k).roundToInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
-        val c = Canvas(b)
-        c.translate(-r.left * k, -r.top * k)
-        drawTile(c, tile, p, photo, k)
-        photo.recycle()
-        return b
+        val k = size / max(r.width(), r.height())
+        val area = Area(floor(r.left * k).toInt(), floor(r.top * k).toInt(), ceil(r.width() * k).toInt() + 1, ceil(r.height() * k).toInt() + 1, k)
+        if (sharp) draw(area, tile, p, photo(p, tile.w * k), false) else sketch(area, tile, p, false)
+        return area.toBitmap(single = true)
     }
 
     companion object {
-        /** Blur radius of collage shadows as a fraction of the mosaic width. */
-        private const val SHADOW = .003f
+        /** How far collage shadows reach, as a fraction of the mosaic width; see drawShadow in renderer.cpp. */
+        private const val REACH = .008f
+        private const val OVERSAMPLING = 1.2f
+        private val DECODERS = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
 
         fun path(tile: ResultTile, w: Float) = Path().apply {
             val o = tile.outline()
@@ -119,31 +133,6 @@ class Renderer(private val load: (id: Long, size: Int) -> Bitmap?) {
             val xs = o.filterIndexed { i, _ -> i % 2 == 0 }
             val ys = o.filterIndexed { i, _ -> i % 2 == 1 }
             return RectF(xs.min() * w, ys.min() * w, xs.max() * w, ys.max() * w)
-        }
-
-        /** Photo pixels to mosaic pixels, the inverse of the mapping described at [Placement]. */
-        fun matrix(tile: ResultTile, p: Placement, photo: Bitmap, w: Float) = Matrix().apply {
-            val k = p.s * photo.width / (tile.w * w)
-            setTranslate(-p.x * photo.width, -p.y * photo.height)
-            postRotate(-Math.toDegrees(p.t.toDouble()).toFloat())
-            postScale((if (p.m == 1) -1 else 1) / k, 1 / k)
-            postRotate(Math.toDegrees(tile.a.toDouble()).toFloat())
-            postTranslate(tile.cx * w, tile.cy * w)
-        }
-
-        /** Contrast around the photo's mean brightness plus a shift of all three YCbCr channels. */
-        fun recolor(p: Placement): ColorMatrix {
-            val g = p.g - 1
-            val y = floatArrayOf(.299f * g, .587f * g, .114f * g)
-            val base = p.dy - g * p.my
-            return ColorMatrix(
-                floatArrayOf(
-                    1 + y[0], y[1], y[2], 0f, base + 1.402f * p.dr,
-                    y[0], 1 + y[1], y[2], 0f, base - .344136f * p.db - .714136f * p.dr,
-                    y[0], y[1], 1 + y[2], 0f, base + 1.772f * p.db,
-                    0f, 0f, 0f, 1f, 0f,
-                ),
-            )
         }
     }
 }

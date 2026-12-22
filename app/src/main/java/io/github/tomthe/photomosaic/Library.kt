@@ -5,8 +5,12 @@ import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.ColorSpace
 import android.graphics.ImageDecoder
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
@@ -16,7 +20,9 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -66,24 +72,73 @@ object Library {
         return photos.filter { (s.albums.isEmpty() || it.albumId in s.albums) && it.taken >= oldest }
     }
 
-    /** Decodes with EXIF orientation applied so that the longer side is at most [size] pixels. */
-    fun decode(context: Context, uri: Uri, size: Int, mutable: Boolean = false): Bitmap =
-        decode(ImageDecoder.createSource(context.contentResolver, uri), size, mutable)
+    /** Decodes so that the longer side is at most [size] pixels. */
+    fun decode(source: ImageDecoder.Source, size: Int): Bitmap = decode(source) { w, h -> size.toFloat() / max(w, h) }
 
-    fun decode(source: ImageDecoder.Source, size: Int, mutable: Boolean = false): Bitmap =
-        ImageDecoder.decodeBitmap(source) { d, info, _ ->
+    /**
+     * Decodes with EXIF orientation applied, reduced by the factor [scale] returns for the full size. The result is
+     * always opaque and has 8 bits per channel.
+     */
+    fun decode(source: ImageDecoder.Source, scale: (Int, Int) -> Float): Bitmap {
+        val b = ImageDecoder.decodeBitmap(source) { d, info, _ ->
             d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-            d.isMutableRequired = mutable
             d.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
-            val longest = max(info.size.width, info.size.height)
-            if (longest > size) {
-                val k = size.toFloat() / longest
-                d.setTargetSize(
-                    (info.size.width * k).roundToInt().coerceAtLeast(1),
-                    (info.size.height * k).roundToInt().coerceAtLeast(1),
-                )
-            }
+            val (w, h) = info.size.width to info.size.height
+            val k = scale(w, h)
+            if (k < 1) d.setTargetSize((w * k).roundToInt().coerceAtLeast(1), (h * k).roundToInt().coerceAtLeast(1))
         }
+        if (!b.hasAlpha() && b.config == Bitmap.Config.ARGB_8888) return b
+        val plain = Bitmap.createBitmap(b.width, b.height, Bitmap.Config.ARGB_8888)
+        Canvas(plain).apply { drawColor(Color.WHITE); drawBitmap(b, 0f, 0f, null) }
+        b.recycle()
+        return plain
+    }
+
+    fun source(context: Context, uri: Uri) = ImageDecoder.createSource(context.contentResolver, uri)
+
+    /**
+     * The small preview that cameras store inside a photo, or null if it can't stand in for the photo. Reading it
+     * takes a fraction of the time needed for the whole file.
+     */
+    fun embeddedPreview(context: Context, uri: Uri): Bitmap? = try {
+        context.contentResolver.openInputStream(uri)?.buffered()?.use {
+            it.mark(2)
+            val jpeg = it.read() == 0xFF && it.read() == 0xD8
+            it.reset()
+            if (jpeg) embeddedPreview(ExifInterface(it)) else null
+        }
+    } catch (e: SecurityException) {
+        throw e
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun embeddedPreview(e: ExifInterface): Bitmap? {
+        // Editors often keep the preview of the unedited photo. Compared to the minute, as saving takes a moment.
+        val taken = e.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)?.take(16)
+        if (taken == null || taken != e.getAttribute(ExifInterface.TAG_DATETIME)?.take(16)) return null
+        val w = e.getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, 0)
+        val h = e.getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, 0)
+        val b = decode(ImageDecoder.createSource(ByteBuffer.wrap(e.thumbnailBytes ?: return null)), 256)
+        // A different shape means that it is cropped or has black bars.
+        if (w == 0 || h == 0 || max(b.width, b.height) < 128 || abs(b.width.toFloat() * h / (b.height.toFloat() * w) - 1) > .02f) return null
+        return upright(b, e.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL))
+    }
+
+    private fun upright(b: Bitmap, orientation: Int): Bitmap {
+        val mirrored = orientation in listOf(
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL, ExifInterface.ORIENTATION_FLIP_VERTICAL,
+            ExifInterface.ORIENTATION_TRANSPOSE, ExifInterface.ORIENTATION_TRANSVERSE,
+        )
+        val angle = when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_180, ExifInterface.ORIENTATION_FLIP_VERTICAL -> 180f
+            ExifInterface.ORIENTATION_ROTATE_90, ExifInterface.ORIENTATION_TRANSVERSE -> 90f
+            ExifInterface.ORIENTATION_ROTATE_270, ExifInterface.ORIENTATION_TRANSPOSE -> 270f
+            else -> 0f
+        }
+        if (!mirrored && angle == 0f) return b
+        return Bitmap.createBitmap(b, 0, 0, b.width, b.height, Matrix().apply { if (mirrored) postScale(-1f, 1f); postRotate(angle) }, true)
+    }
 
     fun pixels(b: Bitmap) = IntArray(b.width * b.height).also { b.getPixels(it, 0, b.width, 0, 0, b.width, b.height) }
 
@@ -105,13 +160,13 @@ object Library {
         val done = AtomicInteger()
         try {
             coroutineScope {
-                repeat(Runtime.getRuntime().availableProcessors().coerceIn(2, 6)) {
+                repeat(Runtime.getRuntime().availableProcessors().coerceIn(2, 8)) {
                     launch(Dispatchers.IO) {
                         while (true) {
                             ensureActive()
                             val p = todo.getOrNull(next.getAndIncrement()) ?: break
                             val b = try {
-                                decode(context, uri(p.id), 256)
+                                embeddedPreview(context, uri(p.id)) ?: decode(source(context, uri(p.id)), 256)
                             } catch (e: SecurityException) {
                                 throw e  // access was withdrawn, which says nothing about the photo
                             } catch (e: Exception) {

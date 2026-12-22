@@ -1,4 +1,5 @@
 #include "imaging.h"
+#include "simd.h"
 
 namespace mosaic {
 
@@ -91,115 +92,50 @@ OwnedImage buildImage(const uint32_t* argb, int w, int h, int tw, int th, int le
     return o;
 }
 
+// Bilinear samples at (x0, y0) + i * (dxi, dyi) + j * (dxj, dyj), clamped to the plane.
 static void samplePlane(const Image::Plane& p, float x0, float y0, float dxi, float dyi, float dxj, float dyj,
-                        int n, float* out) {
-    float mx = (float)p.w - 1.001f, my = (float)p.h - 1.001f;
-    if (mx < 0) mx = 0;
-    if (my < 0) my = 0;
-    int sx = p.w > 1 ? 1 : 0, sy = p.h > 1 ? p.w : 0;
-    for (int j = 0; j < n; j++) {
-        float x = x0 + dxj * j, y = y0 + dyj * j;
-        for (int i = 0; i < n; i++, x += dxi, y += dyi) {
-            float fx = std::min(std::max(x, 0.f), mx), fy = std::min(std::max(y, 0.f), my);
-            int ix = (int)fx, iy = (int)fy;
-            fx -= ix; fy -= iy;
-            const uint8_t* q = p.d + (size_t)iy * p.w + ix;
-            float a = q[0] + fx * (q[sx] - q[0]), b = q[sy] + fx * (q[sy + sx] - q[sy]);
-            *out++ = a + fy * (b - a);
+                        int ni, int nj, float* out) {
+    typedef uint16_t v8h __attribute__((vector_size(16)));
+    const float mx = std::max(0.f, (float)p.w - 1.001f), my = std::max(0.f, (float)p.h - 1.001f);
+    const int down = p.h > 1 ? p.w : 0;
+    const v8f lanes{0, 1, 2, 3, 4, 5, 6, 7};
+    for (int j = 0; j < nj; j++) {
+        const v8f x = lanes * dxi + (x0 + dxj * (float)j), y = lanes * dyi + (y0 + dyj * (float)j);
+        for (int i = 0; i < ni; i += 8) {
+            v8f fx = min8(max8(x + dxi * (float)i, v8f{}), splat8(mx)), fy = min8(max8(y + dyi * (float)i, v8f{}), splat8(my));
+            const v8i ix = __builtin_convertvector(fx, v8i), iy = __builtin_convertvector(fy, v8i), at = iy * p.w + ix;
+            fx -= __builtin_convertvector(ix, v8f); fy -= __builtin_convertvector(iy, v8f);
+            v8h a, b;  // pairs of horizontal neighbours
+            for (int k = 0; k < 8; k++) {
+                const uint8_t* q = p.d + at[k];
+                uint16_t t;
+                if (p.w > 1) { std::memcpy(&t, q, 2); a[k] = t; std::memcpy(&t, q + down, 2); b[k] = t; }
+                else { a[k] = (uint16_t)(q[0] * 257); b[k] = (uint16_t)(q[down] * 257); }
+            }
+            const v8i c = __builtin_convertvector(a, v8i), d = __builtin_convertvector(b, v8i);
+            const v8f c0 = __builtin_convertvector(c & 255, v8f), c1 = __builtin_convertvector(c >> 8, v8f);
+            const v8f d0 = __builtin_convertvector(d & 255, v8f), d1 = __builtin_convertvector(d >> 8, v8f);
+            const v8f upper = c0 + fx * (c1 - c0), v = upper + fy * (d0 + fx * (d1 - d0) - upper);
+            std::memcpy(out + i, &v, sizeof(float) * std::min(8, ni - i));
         }
+        out += ni;
     }
 }
 
-void sampleGrid(const Image& im, float cx, float cy, float ux, float uy, float vx, float vy, int n,
+void sampleGrid(const Image& im, float cx, float cy, float ux, float uy, float vx, float vy, int nu, int nv,
                 float* y, float* cb, float* cr) {
-    float step = std::sqrt(std::fabs(ux * vy - uy * vx)) / n;
+    float step = std::sqrt(std::fabs(ux * vy - uy * vx) / (float)(nu * nv));
     int l = 0;
     while (l + 1 < im.levels && step > 1.42f) { step *= .5f; l++; }
-    auto run = [&](const Image::Plane& p, int m, float* out) {
-        float kx = (float)p.w / im.w, ky = (float)p.h / im.h, inv = 1.f / m;
-        float a = .5f * inv - .5f;
-        samplePlane(p, (cx + a * (ux + vx)) * kx - .5f, (cy + a * (uy + vy)) * ky - .5f, ux * inv * kx,
-                    uy * inv * ky, vx * inv * kx, vy * inv * ky, m, out);
+    auto run = [&](const Image::Plane& p, int mu, int mv, float* out) {
+        float kx = (float)p.w / im.w, ky = (float)p.h / im.h, iu = 1.f / mu, iv = 1.f / mv;
+        float a = .5f * iu - .5f, b = .5f * iv - .5f;
+        samplePlane(p, (cx + a * ux + b * vx) * kx - .5f, (cy + a * uy + b * vy) * ky - .5f, ux * iu * kx,
+                    uy * iu * ky, vx * iv * kx, vy * iv * ky, mu, mv, out);
     };
-    run(im.y[l], n, y);
-    run(im.cb[l], n / 2, cb);  // half the samples of a half-size plane: same level fits
-    run(im.cr[l], n / 2, cr);
-}
-
-namespace {
-struct Tables {
-    float dct16[8][16], dct8[4][8];
-    int yu[40], yv[40], cu[12], cv[12];
-    Tables() {
-        auto fill = [](float* m, int k, int n) {
-            for (int u = 0; u < k; u++)
-                for (int x = 0; x < n; x++)  // scaled so that squared coefficients sum to the mean square
-                    m[u * n + x] = (float)((u ? std::sqrt(2.0) : 1.0) / n * std::cos(M_PI * (x + .5) * u / n));
-        };
-        fill(&dct16[0][0], 8, 16); fill(&dct8[0][0], 4, 8);
-        auto pick = [](int k, int count, int* us, int* vs) {
-            std::vector<std::pair<int, int>> c;
-            for (int v = 0; v < k; v++) for (int u = 0; u < k; u++) if (u || v) c.push_back({v, u});
-            std::stable_sort(c.begin(), c.end(), [](auto a, auto b) {
-                return a.first * a.first + a.second * a.second < b.first * b.first + b.second * b.second; });
-            for (int i = 0; i < count; i++) { vs[i] = c[i].first; us[i] = c[i].second; }
-        };
-        pick(8, 40, yu, yv); pick(4, 12, cu, cv);
-    }
-};
-const Tables T;
-
-template <int K, int N>
-void dct2(const float (&m)[K][N], const float* in, float (&out)[K][K]) {
-    float tmp[K][N] = {};
-    for (int v = 0; v < K; v++)
-        for (int y = 0; y < N; y++) {
-            float f = m[v][y];
-            for (int x = 0; x < N; x++) tmp[v][x] += f * in[y * N + x];
-        }
-    for (int v = 0; v < K; v++)
-        for (int u = 0; u < K; u++) {
-            float s = 0;
-            for (int x = 0; x < N; x++) s += tmp[v][x] * m[u][x];
-            out[v][u] = s;
-        }
-}
-}  // namespace
-
-DescWeights makeWeights(float lines) {
-    DescWeights w;
-    w.scale = 1.6f;
-    for (int i = 0; i < 40; i++) {
-        float f2 = (float)(T.yu[i] * T.yu[i] + T.yv[i] * T.yv[i]);
-        w.w[i] = w.scale * ((1 - lines) + lines * std::sqrt(.6f + .25f * f2));
-    }
-    for (int i = 0; i < 12; i++) w.w[40 + i] = w.w[52 + i] = w.scale * (1.1f - .4f * lines);
-    return w;
-}
-
-void describe(const float* y, const float* cb, const float* cr, const DescWeights& w, Desc& d, float* energy) {
-    float cy[8][8], c1[4][4], c2[4][4];
-    dct2(T.dct16, y, cy); dct2(T.dct8, cb, c1); dct2(T.dct8, cr, c2);
-    auto q = [](float v) { return (int8_t)std::lrint(std::min(127.f, std::max(-127.f, v))); };
-    for (int i = 0; i < 40; i++) d.ac[i] = q(cy[T.yv[i]][T.yu[i]] * w.w[i]);
-    for (int i = 0; i < 12; i++) {
-        d.ac[40 + i] = q(c1[T.cv[i]][T.cu[i]] * w.w[40 + i]);
-        d.ac[52 + i] = q(c2[T.cv[i]][T.cu[i]] * w.w[52 + i]);
-    }
-    d.dc[0] = cy[0][0]; d.dc[1] = c1[0][0]; d.dc[2] = c2[0][0]; d.dc[3] = 0;
-    if (energy) {
-        float e = 0;
-        for (int i = 0; i < 40; i++) { float v = cy[T.yv[i]][T.yu[i]]; e += v * v; }
-        *energy = e;
-    }
-}
-
-float dullness(float energy, float lively) { return lively * 260 * std::exp(-energy / 150); }
-
-void mirrorDesc(const Desc& in, Desc& out) {
-    out = in;
-    for (int i = 0; i < 40; i++) if (T.yu[i] & 1) out.ac[i] = -in.ac[i];
-    for (int i = 0; i < 12; i++) if (T.cu[i] & 1) { out.ac[40 + i] = -in.ac[40 + i]; out.ac[52 + i] = -in.ac[52 + i]; }
+    run(im.y[l], nu, nv, y);
+    run(im.cb[l], nu / 2, nv / 2, cb);  // half the samples of a half-size plane: same level fits
+    run(im.cr[l], nu / 2, nv / 2, cr);
 }
 
 unsigned workerCount() { return std::clamp(std::thread::hardware_concurrency(), 2u, 8u); }

@@ -27,10 +27,10 @@ PhotoStore::PhotoStore(const std::string& path) : path_(path) {
     if (fd_ >= 0) load();
 }
 
-PhotoStore::~PhotoStore() { unmap(); if (fd_ >= 0) close(fd_); }
+PhotoStore::~PhotoStore() { if (fd_ >= 0) close(fd_); }
 
 void PhotoStore::load() {
-    photos_.clear(); byId_.clear();
+    photos_.clear(); byId_.clear(); current_.reset();
     struct stat st {};
     fstat(fd_, &st);
     uint64_t off = 0, total = st.st_size;
@@ -39,7 +39,7 @@ void PhotoStore::load() {
         bool valid = h.magic == MAGIC && h.tw >= 0 && h.tw <= THUMB && h.th >= 0 && h.th <= THUMB &&
                      h.bytes == (h.tw ? mipBytes(h.tw, h.th, LEVELS) : 0) && off + sizeof h + h.bytes <= total;
         if (!valid) break;
-        Photo p{h.id, h.mtime, off + sizeof h, h.tw, h.th};
+        Snapshot::Photo p{h.id, h.mtime, off + sizeof h, h.tw, h.th};
         auto it = byId_.find(h.id);
         if (it != byId_.end()) photos_[it->second] = p;
         else { byId_[h.id] = (int)photos_.size(); photos_.push_back(p); }
@@ -64,19 +64,13 @@ bool PhotoStore::add(int64_t id, int64_t mtime, const uint32_t* argb, int w, int
     std::memcpy(rec.data(), &hd, sizeof hd);
     std::lock_guard<std::mutex> g(mu_);
     if (fd_ < 0 || !writeAll(fd_, rec.data(), rec.size(), size_)) return false;
-    Photo p{id, mtime, size_ + sizeof hd, hd.tw, hd.th};
+    Snapshot::Photo p{id, mtime, size_ + sizeof hd, hd.tw, hd.th};
     size_ += rec.size();
+    current_.reset();
     auto it = byId_.find(id);
     if (it != byId_.end()) photos_[it->second] = p;
     else { byId_[id] = (int)photos_.size(); photos_.push_back(p); }
     return true;
-}
-
-std::vector<std::pair<int64_t, int64_t>> PhotoStore::entries() {
-    std::lock_guard<std::mutex> g(mu_);
-    std::vector<std::pair<int64_t, int64_t>> r;
-    for (auto& p : photos_) r.push_back({p.id, p.mtime});
-    return r;
 }
 
 void PhotoStore::retain(const std::unordered_set<int64_t>& ids) {
@@ -107,24 +101,28 @@ void PhotoStore::retain(const std::unordered_set<int64_t>& ids) {
         close(out); unlink(tmp.c_str());
         return;
     }
-    unmap(); close(fd_); fd_ = out;
+    close(fd_); fd_ = out;
     load();
 }
 
-void PhotoStore::unmap() {
-    if (base_) munmap(base_, mapped_);
-    base_ = nullptr; mapped_ = 0;
-}
-
-void PhotoStore::map() {
+std::shared_ptr<const Snapshot> PhotoStore::snapshot() {
     std::lock_guard<std::mutex> g(mu_);
-    if (mapped_ == size_) return;
-    unmap();
-    void* p = mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd_, 0);
-    if (p != MAP_FAILED) { base_ = (uint8_t*)p; mapped_ = size_; }
+    if (!current_) {
+        auto s = std::make_shared<Snapshot>();
+        s->photos_ = photos_; s->byId_ = byId_;
+        void* p = size_ && fd_ >= 0 ? mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd_, 0) : MAP_FAILED;
+        if (p != MAP_FAILED) {
+            s->base_ = (uint8_t*)p; s->mapped_ = size_;
+            madvise(p, size_, MADV_WILLNEED);
+        }
+        current_ = s;
+    }
+    return current_;
 }
 
-Image PhotoStore::image(int i) const {
+Snapshot::~Snapshot() { if (base_) munmap(base_, mapped_); }
+
+Image Snapshot::image(int i) const {
     const Photo& p = photos_[i];
     if (!p.tw || !base_ || p.offset + mipBytes(p.tw, p.th, LEVELS) > mapped_) return {};
     return mipView(base_ + p.offset, p.tw, p.th, LEVELS);
