@@ -92,6 +92,20 @@ OwnedImage buildImage(const uint32_t* argb, int w, int h, int tw, int th, int le
     return o;
 }
 
+void shrink(const Image::Plane& p, float cw, float ch, int w, int h, std::vector<float>& out) {
+    const float fx = (float)p.w / cw, fy = (float)p.h / ch;
+    out.resize((size_t)w * h);
+    for (int y = 0; y < h; y++) {
+        const int y0 = std::min(p.h - 1, (int)((float)y * fy)), y1 = std::clamp((int)((float)(y + 1) * fy), y0 + 1, p.h);
+        for (int x = 0; x < w; x++) {
+            const int x0 = std::min(p.w - 1, (int)((float)x * fx)), x1 = std::clamp((int)((float)(x + 1) * fx), x0 + 1, p.w);
+            int sum = 0;
+            for (int j = y0; j < y1; j++) for (int i = x0; i < x1; i++) sum += p.d[j * p.w + i];
+            out[(size_t)y * w + x] = (float)sum / (float)((x1 - x0) * (y1 - y0));
+        }
+    }
+}
+
 // Bilinear samples at (x0, y0) + i * (dxi, dyi) + j * (dxj, dyj), clamped to the plane.
 static void samplePlane(const Image::Plane& p, float x0, float y0, float dxi, float dyi, float dxj, float dyj,
                         int ni, int nj, float* out) {

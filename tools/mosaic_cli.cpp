@@ -1,18 +1,55 @@
 // Desktop harness for the engine.
 //   mosaic_cli index STORE RAW          RAW: repeated {int64 id, int32 w, int32 h, w*h ARGB}
+//   mosaic_cli areas STORE PIECES       finds the areas of all photos for style=4, which looks for them in STORE.areas
+//   mosaic_cli pieces STORE PIECES RAW  RAW: repeated {int64 id, int32 n, n times {float quality, int32 points, points times
+//                                       {float x, y as fractions of the photo}}}, for style=5 in STORE.objects
 //   mosaic_cli run STORE TARGET OUT.json [key=value ...]    TARGET: {int32 w, int32 h, w*h ARGB}
 //     sketch=WIDTH also writes OUT.json.raw, drawn from the index: {int32 w, int32 h, w*h ARGB}
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include "../app/src/main/cpp/pieces.h"
 #include "../app/src/main/cpp/renderer.h"
 using namespace mosaic;
 
 int main(int argc, char** argv) {
     if (argc < 4) return 1;
     PhotoStore store(argv[2]);
-    std::ifstream in(argv[3], std::ios::binary);
+    auto t0 = std::chrono::steady_clock::now();
+    auto sec = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+    if (!strcmp(argv[1], "areas")) {
+        remove(argv[3]);
+        PhotoStore out(argv[3], PhotoStore::PIECES);
+        const auto s = store.snapshot();
+        std::atomic<int> pieces{0};
+        parallelFor((int)s->photos().size(), 8, [&](int b, int e, int) {
+            for (int i = b; i < e; i++) {
+                const Image im = s->image(i);
+                const PackedPieces p = im.w ? packPieces(im, findAreas(im)) : PackedPieces{};
+                pieces += p.count;
+                out.add(s->photos()[i].id, s->photos()[i].mtime, p);
+            }
+        });
+        printf("%d pieces from %zu photos in %.1fs\n", (int)pieces, s->photos().size(), sec());
+        return 0;
+    }
+    std::ifstream in(argv[argc > 4 && !strcmp(argv[1], "pieces") ? 4 : 3], std::ios::binary);
+    if (!strcmp(argv[1], "pieces")) {
+        remove(argv[3]);
+        PhotoStore out(argv[3], PhotoStore::PIECES);
+        const auto s = store.snapshot();
+        int64_t id; int32_t n, k; int pieces = 0;
+        while (in.read((char*)&id, 8) && in.read((char*)&n, 4)) {
+            std::vector<Piece> all(n);
+            for (Piece& p : all) { in.read((char*)&p.quality, 4); in.read((char*)&k, 4); p.outline.resize(k); in.read((char*)p.outline.data(), k * 8); }
+            const PackedPieces p = packPieces(s->image(s->find(id)), all);
+            pieces += p.count;
+            out.add(id, 0, p);
+        }
+        printf("%d pieces\n", pieces);
+        return 0;
+    }
     if (!strcmp(argv[1], "index")) {
         int64_t id; int32_t d[2];
         std::vector<uint32_t> px;
@@ -29,9 +66,15 @@ int main(int argc, char** argv) {
     std::vector<uint32_t> px((size_t)d[0] * d[1]);
     in.read((char*)px.data(), px.size() * 4);
     Settings s;
-    int limit = 0, sketch = 0;
+    int limit = 0, sketch = 0, without = -1;
+    std::vector<uint8_t> subject; int32_t sd[2] = {0, 0};
     for (int i = 5; i < argc; i++) {
         char k[32]; float v;
+        if (!strncmp(argv[i], "subject=", 8)) {  // file: {int32 w, int32 h, w*h bytes, 1 = main thing}
+            std::ifstream f(argv[i] + 8, std::ios::binary);
+            f.read((char*)sd, 8); subject.resize((size_t)sd[0] * sd[1]); f.read((char*)subject.data(), (std::streamsize)subject.size());
+            continue;
+        }
         if (sscanf(argv[i], "%31[^=]=%f", k, &v) != 2) continue;
         std::string n = k;
         if (n == "tiles") s.tiles = (int)v; else if (n == "recolor") s.recolor = v; else if (n == "lines") s.lines = v;
@@ -39,18 +82,20 @@ int main(int argc, char** argv) {
         else if (n == "uses") s.maxUses = (int)v; else if (n == "zoom") s.zoom = v; else if (n == "style") s.style = (int)v;
         else if (n == "lively") s.lively = v; else if (n == "whole") s.whole = v; else if (n == "fx") s.focus.push_back({v, 0, .1f});
         else if (n == "fy") s.focus.back().y = v; else if (n == "fr") s.focus.back().r = v;
-        else if (n == "limit") limit = (int)v; else if (n == "sketch") sketch = (int)v; else { printf("unknown %s\n", k); return 1; }
+        else if (n == "limit") limit = (int)v; else if (n == "without") without = (int)v; else if (n == "sketch") sketch = (int)v; else { printf("unknown %s\n", k); return 1; }
     }
     const auto index = store.snapshot();
     std::unordered_set<int64_t> allowed;
-    for (auto& p : index->photos()) if (!limit || (int)allowed.size() < limit) allowed.insert(p.id);
-    auto t0 = std::chrono::steady_clock::now();
-    auto sec = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+    for (auto& p : index->photos()) if ((!limit || (int)allowed.size() < limit) && p.id != without) allowed.insert(p.id);
+    PhotoStore cuts(std::string(argv[2]) + (s.style == STYLE_OBJECTS ? ".objects" : ".areas"), PhotoStore::PIECES);
+    const auto pieces = s.style >= STYLE_SEGMENTS ? cuts.snapshot() : nullptr;
+    t0 = std::chrono::steady_clock::now();
+    const Subject main{std::move(subject), sd[0], sd[1]};
     std::string last; double began = 0;
     Result r = generate(*index, px.data(), d[0], d[1], s, &allowed, [&](const char* st, float) {
         if (last != st) { if (!last.empty()) printf("  %-26s %.2fs\n", last.c_str(), sec() - began); last = st; began = sec(); }
         return true;
-    });
+    }, pieces.get(), sd[0] ? &main : nullptr);
     printf("  %-26s %.2fs\n", last.c_str(), sec() - began);
     double cost = 0, area = 0;
     std::unordered_map<int, int> uses; int most = 0;
@@ -65,9 +110,15 @@ int main(int argc, char** argv) {
         int32_t size[2] = {sketch, (int32_t)((int64_t)sketch * d[1] / d[0])};
         std::vector<uint32_t> out((size_t)size[0] * size[1]);
         began = sec();
+        if (pieces) {
+            // Tiny gaps between the pieces show the colours of the target.
+            const float a = (float)d[1] / (float)d[0];
+            const OwnedImage ground = buildImage(px.data(), d[0], d[1], 96, std::max(2, (int)(96 * a)), 1);
+            drawTile({out.data(), 0, 0, size[0], size[1], (float)sketch}, {.5f, a / 2, 1, a, 0, .5f, .5f, 1, 0, false, {1, 128, {}, {}, {}}, {}, {}}, ground.img, false);
+        }
         for (auto& t : r.tiles)
             drawTile({out.data(), 0, 0, size[0], size[1], (float)sketch}, place(r, t.tile, t.cands[0], *index), index->image(t.cands[0].photo),
-                     s.style == STYLE_COLLAGE);
+                     s.style >= STYLE_COLLAGE);
         printf("sketch %.1f ms\n", (sec() - began) * 1000);
         std::ofstream f(std::string(argv[4]) + ".raw", std::ios::binary);
         f.write((char*)size, 8); f.write((char*)out.data(), (std::streamsize)out.size() * 4);

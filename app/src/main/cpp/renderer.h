@@ -12,6 +12,7 @@ struct Placed {
     bool mirror;
     Recolor rc;
     std::vector<Pt> poly;  // empty = the whole rectangle
+    std::vector<Pt> clip;  // hides everything outside, unless it is empty
 };
 Placed place(const Result& r, const Tile& t, const Candidate& c, const Snapshot& store);
 

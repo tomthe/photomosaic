@@ -12,7 +12,7 @@
 
 namespace mosaic {
 
-enum Style { STYLE_ADAPTIVE = 0, STYLE_GRID = 1, STYLE_POLYGONS = 2, STYLE_COLLAGE = 3 };
+enum Style { STYLE_ADAPTIVE = 0, STYLE_GRID = 1, STYLE_POLYGONS = 2, STYLE_COLLAGE = 3, STYLE_SEGMENTS = 4, STYLE_OBJECTS = 5 };
 
 struct Settings {
     int tiles = 150;        // wanted number of tiles
@@ -77,6 +77,7 @@ struct Candidate {
     Xform xf;
     Recolor rc;
     float cost;
+    std::shared_ptr<const std::vector<Pt>> cut{};  // outline in fractions of the photo, if only a piece of it is shown
 };
 
 struct TileResult {
@@ -93,15 +94,17 @@ struct Result {
 // Return false to cancel. Always called on the thread that called generate().
 using Progress = std::function<bool(const char* stage, float fraction)>;
 
-// The indexed photos at one moment. Stays valid whatever happens to the store afterwards.
+// The records of a store at one moment. Stays valid whatever happens to the store afterwards.
 class Snapshot {
 public:
-    struct Photo { int64_t id, mtime; uint64_t offset; int tw, th; };
+    // tw and th are the size of the small picture, or the number of pieces and 0. All are 0 if there is nothing to show.
+    struct Photo { int64_t id, mtime; uint64_t offset; uint32_t bytes; int tw, th; };
     Snapshot() = default;
     Snapshot(const Snapshot&) = delete;
     ~Snapshot();
     const std::vector<Photo>& photos() const { return photos_; }
-    Image image(int index) const;  // w == 0 if the photo couldn't be decoded
+    const uint8_t* data(int index) const;  // nullptr if there is none
+    Image image(int index) const;          // w == 0 if the photo couldn't be decoded
     int find(int64_t id) const { auto it = byId_.find(id); return it == byId_.end() ? -1 : it->second; }
 
 private:
@@ -112,22 +115,31 @@ private:
     uint64_t mapped_ = 0;
 };
 
-// Append-only file with one small multi-resolution thumbnail per photo. Safe to use from several threads.
+struct PackedPieces;
+
+// Append-only file with one record per photo: a small picture in several resolutions, or the pieces that can be cut
+// out of the photo. Safe to use from several threads.
 class PhotoStore {
 public:
     static constexpr int THUMB = 128;
+    enum Kind { PICTURES, PIECES };
 
-    explicit PhotoStore(const std::string& path);
+    explicit PhotoStore(const std::string& path, Kind kind = PICTURES);
     ~PhotoStore();
     bool ok() const { return fd_ >= 0; }
     // Pixels are 0xAARRGGBB. w == 0 records a photo that can't be decoded so that it isn't retried.
     bool add(int64_t id, int64_t mtime, const uint32_t* argb, int w, int h);
+    bool add(int64_t id, int64_t mtime, const PackedPieces& pieces);
     void retain(const std::unordered_set<int64_t>& ids);
     std::shared_ptr<const Snapshot> snapshot();
 
 private:
+    struct Header { uint32_t magic, bytes; int64_t id, mtime; int32_t tw, th; };
+    bool valid(const Header& h) const;
+    bool append(Header h, const std::vector<uint8_t>& data);
     void load();
     std::string path_;
+    Kind kind_;
     int fd_ = -1;
     uint64_t size_ = 0;
     std::vector<Snapshot::Photo> photos_;
@@ -136,9 +148,13 @@ private:
     std::mutex mu_;
 };
 
-// allowed == nullptr uses every photo.
+// Marks the main thing in a picture with 1.
+struct Subject { std::vector<uint8_t> d; int w, h; };
+
+// allowed == nullptr uses every photo. pieces has to be there for the styles that are made of them, subject is optional.
 Result generate(const Snapshot& store, const uint32_t* target, int w, int h, const Settings& s,
-                const std::unordered_set<int64_t>* allowed, const Progress& progress);
+                const std::unordered_set<int64_t>* allowed, const Progress& progress, const Snapshot* pieces = nullptr,
+                const Subject* subject = nullptr);
 
 std::string toJson(const Result& r, const Snapshot& store);
 

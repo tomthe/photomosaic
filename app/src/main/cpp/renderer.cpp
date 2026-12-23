@@ -1,3 +1,4 @@
+#include "coverage.h"
 #include "renderer.h"
 #include "simd.h"
 
@@ -18,59 +19,6 @@ inline v8u pack(v8f r, v8f g, v8f b, v8f a) {
     auto byte = [](v8f v) { return (v8u)__builtin_convertvector(min8(max8(v, v8f{}), splat8(255)) + .5f, v8i); };
     return byte(r) << R | byte(g) << G | byte(b) << B | byte(a) << A;
 }
-
-// Exact share of every pixel that a polygon covers, for the rows top to bottom.
-class Coverage {
-public:
-    int x0, x1, y0, y1;
-
-    Coverage(const std::vector<Pt>& p, int top, int bottom) {
-        float l = 1e9f, r = -1e9f, t = 1e9f, b = -1e9f;
-        for (const Pt& v : p) { l = std::min(l, v.x); r = std::max(r, v.x); t = std::min(t, v.y); b = std::max(b, v.y); }
-        x0 = (int)std::floor(l); x1 = (int)std::ceil(r) + 1;
-        y0 = std::max(top, (int)std::floor(t)); y1 = std::max(y0, std::min(bottom, (int)std::ceil(b)));
-        stride_ = x1 - x0 + 8;  // room to read whole vectors
-        a_.assign((size_t)stride_ * (y1 - y0), 0);
-        for (size_t i = 0; i < p.size(); i++) edge(p[i], p[(i + 1) % p.size()]);
-        for (int y = y0; y < y1; y++) {
-            float sum = 0, *q = &a_[(size_t)stride_ * (y - y0)];
-            for (int x = 0; x < x1 - x0; x++) {
-                sum += q[x];
-                float v = std::fabs(sum);
-                q[x] = v < .002f ? 0 : v > .998f ? 1 : v;
-            }
-        }
-    }
-    const float* row(int y) const { return &a_[(size_t)stride_ * (y - y0)]; }
-
-private:
-    // Notes for every row how the area on the right of the edge changes from pixel to pixel.
-    void edge(Pt a, Pt b) {
-        if (a.y == b.y) return;
-        const float dir = a.y < b.y ? 1.f : -1.f;
-        if (dir < 0) std::swap(a, b);
-        const float slope = (b.x - a.x) / (b.y - a.y);
-        for (int y = std::max(y0, (int)std::floor(a.y)); y < std::min(y1, (int)std::ceil(b.y)); y++) {
-            const float from = std::max((float)y, a.y), to = std::min((float)(y + 1), b.y), d = (to - from) * dir;
-            float l = a.x + (from - a.y) * slope - (float)x0, r = a.x + (to - a.y) * slope - (float)x0;
-            if (l > r) std::swap(l, r);
-            l = std::max(l, 0.f); r = std::clamp(r, l, (float)(x1 - x0 - 1));  // rounding
-            float* q = &a_[(size_t)stride_ * (y - y0)];
-            const int first = (int)l, last = std::max(first, (int)std::ceil(r) - 1);
-            float before = 0;
-            for (int x = first; x <= last; x++) {
-                const float s = std::max(l, (float)x), e = std::min(r, (float)(x + 1));
-                const float right = first == last ? (float)(x + 1) - (l + r) / 2
-                                                  : ((s - l) + (e - s) * ((float)(x + 1) - (s + e) / 2)) / (r - l);
-                q[x] += d * (right - before);
-                before = right;
-            }
-            q[last + 1] += d * (1 - before);
-        }
-    }
-    int stride_;
-    std::vector<float> a_;
-};
 
 // Darkens the canvas like a blurred rectangle with half the sides hw and hh, all in pixels.
 void drawShadow(const Canvas& c, float cx, float cy, float hw, float hh, float cosA, float sinA) {
@@ -109,8 +57,13 @@ void drawTile(const Canvas& c, const Placed& t, const Pixels* photo, bool overla
     } else {
         for (Pt p : t.poly) outline.push_back({p.x * W, p.y * W});
     }
-    if (overlap) drawShadow(c, cx, cy, hw, hh, ca, sa);
-    const Coverage cover(outline, c.top, c.top + c.h);
+    if (overlap && t.poly.empty()) drawShadow(c, cx, cy, hw, hh, ca, sa);
+    Coverage cover(outline, c.top, c.top + c.h, c.left, c.left + c.w);
+    if (!t.clip.empty()) {
+        std::vector<Pt> p;
+        for (Pt v : t.clip) p.push_back({v.x * W, v.y * W});
+        cover.clip(Coverage(p, cover.y0, cover.y1, cover.x0, cover.x1));
+    }
     if (photo && (photo->w < 2 || photo->h < 2)) photo = nullptr;
 
     // Position in the tile: (lx, ly) from its centre along its sides. Position in the photo:

@@ -91,17 +91,8 @@ Field::Field(const Context& ctx, int pixels, float contrast) {
     const size_t n = (size_t)w * h;
     const Image::Plane planes[3] = {ctx.target.y[0], ctx.target.cb[0], ctx.target.cr[0]};
     for (int p = 0; p < 3; p++) {
-        const Image::Plane& P = planes[p];
-        c[p].resize(n);
-        const float fx = P.w / cw, fy = P.h / ch, scale = p ? 1.4f * contrast : contrast;
-        for (int y = 0; y < h; y++) {
-            int y0 = std::min(P.h - 1, (int)(y * fy)), y1 = std::clamp((int)((y + 1) * fy), y0 + 1, P.h);
-            for (int x = 0; x < w; x++) {
-                int x0 = std::min(P.w - 1, (int)(x * fx)), x1 = std::clamp((int)((x + 1) * fx), x0 + 1, P.w), sum = 0;
-                for (int j = y0; j < y1; j++) for (int i = x0; i < x1; i++) sum += P.d[j * P.w + i];
-                c[p][(size_t)y * w + x] = ((float)sum / ((x1 - x0) * (y1 - y0)) - 128) * scale;
-            }
-        }
+        shrink(planes[p], cw, ch, w, h, c[p]);
+        for (float& v : c[p]) v = (v - 128) * (p ? 1.4f * contrast : contrast);
     }
 
     simplify(c, w, h, ctx.s.tiles);

@@ -2,14 +2,13 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "imaging.h"
+#include "pieces.h"
 
 namespace mosaic {
 
 namespace {
-constexpr uint32_t MAGIC = 0x314D5450;  // bump when the record layout changes
+constexpr uint32_t MAGIC[] = {0x314D5450, 0x31435450};  // bump when the layout of the records changes
 constexpr int LEVELS = 3;
-struct Header { uint32_t magic; uint32_t bytes; int64_t id, mtime; int32_t tw, th; };
 
 bool writeAll(int fd, const void* data, size_t n, uint64_t off) {
     auto* p = (const uint8_t*)data;
@@ -22,12 +21,18 @@ bool writeAll(int fd, const void* data, size_t n, uint64_t off) {
 }
 }  // namespace
 
-PhotoStore::PhotoStore(const std::string& path) : path_(path) {
+PhotoStore::PhotoStore(const std::string& path, Kind kind) : path_(path), kind_(kind) {
     fd_ = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (fd_ >= 0) load();
 }
 
 PhotoStore::~PhotoStore() { if (fd_ >= 0) close(fd_); }
+
+bool PhotoStore::valid(const Header& h) const {
+    if (h.magic != MAGIC[kind_] || h.tw < 0 || h.th < 0) return false;
+    if (kind_ == PIECES) return h.bytes >= h.tw * sizeof(PieceInfo) && h.bytes < (1u << 24);
+    return h.tw <= THUMB && h.th <= THUMB && h.bytes == (h.tw ? mipBytes(h.tw, h.th, LEVELS) : 0);
+}
 
 void PhotoStore::load() {
     photos_.clear(); byId_.clear(); current_.reset();
@@ -36,10 +41,8 @@ void PhotoStore::load() {
     uint64_t off = 0, total = st.st_size;
     Header h;
     while (off + sizeof h <= total && pread(fd_, &h, sizeof h, (off_t)off) == (ssize_t)sizeof h) {
-        bool valid = h.magic == MAGIC && h.tw >= 0 && h.tw <= THUMB && h.th >= 0 && h.th <= THUMB &&
-                     h.bytes == (h.tw ? mipBytes(h.tw, h.th, LEVELS) : 0) && off + sizeof h + h.bytes <= total;
-        if (!valid) break;
-        Snapshot::Photo p{h.id, h.mtime, off + sizeof h, h.tw, h.th};
+        if (!valid(h) || off + sizeof h + h.bytes > total) break;
+        Snapshot::Photo p{h.id, h.mtime, off + sizeof h, h.bytes, h.tw, h.th};
         auto it = byId_.find(h.id);
         if (it != byId_.end()) photos_[it->second] = p;
         else { byId_[h.id] = (int)photos_.size(); photos_.push_back(p); }
@@ -49,28 +52,34 @@ void PhotoStore::load() {
     if (off < total && ftruncate(fd_, (off_t)off) != 0) { close(fd_); fd_ = -1; }
 }
 
-bool PhotoStore::add(int64_t id, int64_t mtime, const uint32_t* argb, int w, int h) {
-    Header hd{MAGIC, 0, id, mtime, 0, 0};
-    std::vector<uint8_t> rec(sizeof hd);
-    if (w > 0 && h > 0) {
-        float k = (float)THUMB / std::max(w, h);
-        // very long panoramas keep a usable short side
-        hd.tw = std::clamp((int)std::lrint(w * k), 16, THUMB);
-        hd.th = std::clamp((int)std::lrint(h * k), 16, THUMB);
-        OwnedImage o = buildImage(argb, w, h, hd.tw, hd.th, LEVELS);
-        hd.bytes = (uint32_t)o.data.size();
-        rec.insert(rec.end(), o.data.begin(), o.data.end());
-    }
-    std::memcpy(rec.data(), &hd, sizeof hd);
+bool PhotoStore::append(Header h, const std::vector<uint8_t>& data) {
+    h.magic = MAGIC[kind_]; h.bytes = (uint32_t)data.size();
+    std::vector<uint8_t> rec(sizeof h + data.size());
+    std::memcpy(rec.data(), &h, sizeof h);
+    if (!data.empty()) std::memcpy(rec.data() + sizeof h, data.data(), data.size());
     std::lock_guard<std::mutex> g(mu_);
     if (fd_ < 0 || !writeAll(fd_, rec.data(), rec.size(), size_)) return false;
-    Snapshot::Photo p{id, mtime, size_ + sizeof hd, hd.tw, hd.th};
+    Snapshot::Photo p{h.id, h.mtime, size_ + sizeof h, h.bytes, h.tw, h.th};
     size_ += rec.size();
     current_.reset();
-    auto it = byId_.find(id);
+    auto it = byId_.find(h.id);
     if (it != byId_.end()) photos_[it->second] = p;
-    else { byId_[id] = (int)photos_.size(); photos_.push_back(p); }
+    else { byId_[h.id] = (int)photos_.size(); photos_.push_back(p); }
     return true;
+}
+
+bool PhotoStore::add(int64_t id, int64_t mtime, const uint32_t* argb, int w, int h) {
+    Header hd{0, 0, id, mtime, 0, 0};
+    if (w <= 0 || h <= 0) return append(hd, {});
+    float k = (float)THUMB / std::max(w, h);
+    // very long panoramas keep a usable short side
+    hd.tw = std::clamp((int)std::lrint(w * k), 16, THUMB);
+    hd.th = std::clamp((int)std::lrint(h * k), 16, THUMB);
+    return append(hd, buildImage(argb, w, h, hd.tw, hd.th, LEVELS).data);
+}
+
+bool PhotoStore::add(int64_t id, int64_t mtime, const PackedPieces& pieces) {
+    return append({0, 0, id, mtime, pieces.count, 0}, pieces.data);
 }
 
 void PhotoStore::retain(const std::unordered_set<int64_t>& ids) {
@@ -81,7 +90,7 @@ void PhotoStore::retain(const std::unordered_set<int64_t>& ids) {
     for (auto& p : photos_) {
         if (!ids.count(p.id)) continue;
         kept.push_back(p);
-        live += sizeof(Header) + (p.tw ? mipBytes(p.tw, p.th, LEVELS) : 0);
+        live += sizeof(Header) + p.bytes;
     }
     if (live * 5 > size_ * 4) {
         // Not worth rewriting the file: what is gone is only forgotten until it is loaded again.
@@ -97,7 +106,7 @@ void PhotoStore::retain(const std::unordered_set<int64_t>& ids) {
     bool good = true;
     std::vector<uint8_t> buf;
     for (auto& p : kept) {
-        buf.resize(sizeof(Header) + (p.tw ? mipBytes(p.tw, p.th, LEVELS) : 0));
+        buf.resize(sizeof(Header) + p.bytes);
         good = pread(fd_, buf.data(), buf.size(), (off_t)(p.offset - sizeof(Header))) == (ssize_t)buf.size() &&
                writeAll(out, buf.data(), buf.size(), off);
         if (!good) break;
@@ -128,10 +137,14 @@ std::shared_ptr<const Snapshot> PhotoStore::snapshot() {
 
 Snapshot::~Snapshot() { if (base_) munmap(base_, mapped_); }
 
-Image Snapshot::image(int i) const {
+const uint8_t* Snapshot::data(int i) const {
     const Photo& p = photos_[i];
-    if (!p.tw || !base_ || p.offset + mipBytes(p.tw, p.th, LEVELS) > mapped_) return {};
-    return mipView(base_ + p.offset, p.tw, p.th, LEVELS);
+    return p.bytes && base_ && p.offset + p.bytes <= mapped_ ? base_ + p.offset : nullptr;
+}
+
+Image Snapshot::image(int i) const {
+    const uint8_t* d = data(i);
+    return d ? mipView(d, photos_[i].tw, photos_[i].th, LEVELS) : Image{};
 }
 
 }  // namespace mosaic

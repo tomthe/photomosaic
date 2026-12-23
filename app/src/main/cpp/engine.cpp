@@ -1,6 +1,7 @@
 #include <cstdio>
 #include <numeric>
 #include "align.h"
+#include "cutouts.h"
 #include "renderer.h"
 
 namespace mosaic {
@@ -354,7 +355,8 @@ double distribute(const Context& c, const std::vector<int>& group, const std::ve
 }  // namespace
 
 Result generate(const Snapshot& store, const uint32_t* target, int w, int h, const Settings& s,
-                const std::unordered_set<int64_t>* allowed, const Progress& progress) {
+                const std::unordered_set<int64_t>* allowed, const Progress& progress, const Snapshot* pieces,
+                const Subject* subject) {
     Result r;
     r.w = w; r.h = h;
     std::vector<int> photos;
@@ -369,6 +371,10 @@ Result generate(const Snapshot& store, const uint32_t* target, int w, int h, con
     auto cancelled = [&] { r.tiles.clear(); r.error = "cancelled"; return r; };
 
     const std::vector<int> group = groupDuplicates(c);
+    if (s.style >= STYLE_SEGMENTS) {
+        if (!pieces) { r.error = "No pieces"; return r; }
+        return cutouts(c, *pieces, group, subject, r) ? r : cancelled();
+    }
     const Layouts layouts = makeLayouts(c);
     if (layouts.empty() || layouts[0].empty()) return cancelled();
     // Collage tiles are tilted themselves, the photos lie straight in them.
@@ -399,8 +405,18 @@ Placed place(const Result& r, const Tile& t, const Candidate& c, const Snapshot&
     const auto& p = store.photos()[c.photo];
     const float k = 1.f / std::max(1, r.w);
     Placed o{t.cx * k, t.cy * k, t.w * k, t.h * k, t.angle, c.xf.cx / p.tw, c.xf.cy / p.th,
-             c.xf.s * std::sqrt(t.w / t.h) / p.tw, c.xf.theta, c.xf.mirror, c.rc, t.poly};
+             c.xf.s * std::sqrt(t.w / t.h) / p.tw, c.xf.theta, c.xf.mirror, c.rc, t.poly, {}};
     for (Pt& v : o.poly) v = {v.x * k, v.y * k};
+    if (c.cut) {
+        // Backwards from the photo to the mosaic.
+        const float back = o.w / (o.s * p.tw), cp = std::cos(o.theta), sp = std::sin(o.theta), ct = std::cos(o.angle), st = std::sin(o.angle);
+        o.clip.swap(o.poly);
+        for (const Pt& v : *c.cut) {
+            const float x = (v.x - o.x) * p.tw * back, y = (v.y - o.y) * p.th * back;
+            const float u = (o.mirror ? -1.f : 1.f) * (cp * x + sp * y), w = cp * y - sp * x;
+            o.poly.push_back({o.cx + ct * u - st * w, o.cy + st * u + ct * w});
+        }
+    }
     return o;
 }
 
@@ -416,15 +432,22 @@ std::string toJson(const Result& r, const Snapshot& store) {
             if (!i) {
                 add("%s{\"cx\":%.6f,\"cy\":%.6f,\"w\":%.6f,\"h\":%.6f,\"a\":%.5f,\"poly\":[", &t == &r.tiles[0] ? "" : ",", p.cx, p.cy,
                     p.w, p.h, p.angle);
-                for (size_t j = 0; j < p.poly.size(); j++) add("%s%.6f,%.6f", j ? "," : "", p.poly[j].x, p.poly[j].y);
+                const std::vector<Pt>& outline = t.cands[i].cut ? p.clip : p.poly;
+                for (size_t j = 0; j < outline.size(); j++) add("%s%.6f,%.6f", j ? "," : "", outline[j].x, outline[j].y);
                 o += "],\"cands\":[";
             }
             add("%s{\"id\":%lld,\"x\":%.5f,\"y\":%.5f,\"s\":%.5f,\"t\":%.5f,\"m\":%d,", i ? "," : "",
                 (long long)store.photos()[t.cands[i].photo].id, p.x, p.y, p.s, p.theta, p.mirror ? 1 : 0);
             const Recolor& c = p.rc;
             add("\"g\":%.4f,\"my\":%.2f,\"dy\":%.2f,\"db\":%.2f,\"dr\":%.2f,", c.gain, c.meanY, c.shift[0], c.shift[1], c.shift[2]);
-            add("\"sl\":[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f],\"e\":%.2f}", c.slopeX[0], c.slopeY[0], c.slopeX[1], c.slopeY[1], c.slopeX[2],
+            add("\"sl\":[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f],\"e\":%.2f", c.slopeX[0], c.slopeY[0], c.slopeX[1], c.slopeY[1], c.slopeX[2],
                 c.slopeY[2], t.cands[i].cost);
+            if (t.cands[i].cut) {
+                const char* next = ",\"cut\":[";
+                for (const Pt& v : *t.cands[i].cut) { add("%s%.4f,%.4f", next, v.x, v.y); next = ","; }
+                o += "]";
+            }
+            o += "}";
         }
         o += "]}";
     }

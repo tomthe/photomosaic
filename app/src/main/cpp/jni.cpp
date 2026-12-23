@@ -76,7 +76,7 @@ static Placed unpack(JNIEnv* env, jfloatArray a) {
     std::vector<float> f(env->GetArrayLength(a));
     env->GetFloatArrayRegion(a, 0, (jsize)f.size(), f.data());
     Placed p{f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9] > 0,
-             {f[10], f[11], {f[12], f[13], f[14]}, {f[15], f[17], f[19]}, {f[16], f[18], f[20]}}, {}};
+             {f[10], f[11], {f[12], f[13], f[14]}, {f[15], f[17], f[19]}, {f[16], f[18], f[20]}}, {}, {}};
     for (size_t i = 21; i + 1 < f.size(); i += 2) p.poly.push_back({f[i], f[i + 1]});
     return p;
 }

@@ -35,16 +35,16 @@ def draw(canvas, tile, cand, files, W, size=700):
     k = cand["s"] * pw / tw  # photo pixels per output pixel
     c, s, m = math.cos(cand["t"]), math.sin(cand["t"]), -1 if cand["m"] else 1
     ca, sa = math.cos(tile["a"]), math.sin(tile["a"])
-    pts = tile["poly"]
-    if pts: poly = [(x * W, y * W) for x, y in zip(pts[::2], pts[1::2])]
-    else: poly = [(tile["cx"] * W + ca * x - sa * y, tile["cy"] * W + sa * x + ca * y)
-                  for x, y in [(-tw/2, -th/2), (tw/2, -th/2), (tw/2, th/2), (-tw/2, th/2)]]
-    x0, y0 = max(0, int(min(p[0] for p in poly))), max(0, int(min(p[1] for p in poly)))
-    x1 = min(canvas.width, math.ceil(max(p[0] for p in poly))); y1 = min(canvas.height, math.ceil(max(p[1] for p in poly)))
-    if x1 <= x0 or y1 <= y0: return
     # output -> tile local (inverse tile rotation) -> mirror -> photo rotation
     A = np.array([[c, -s], [s, c]]) @ np.diag([m, 1]) @ np.array([[ca, sa], [-sa, ca]]) * k
-    off = A @ np.array([x0 - tile["cx"] * W, y0 - tile["cy"] * W]) + [cand["x"] * pw, cand["y"] * ph]
+    centre, spot = np.array([tile["cx"] * W, tile["cy"] * W]), np.array([cand["x"] * pw, cand["y"] * ph])
+    polys = [np.reshape(tile["poly"], (-1, 2)) * W] if tile["poly"] else []
+    if "cut" in cand: polys.append((np.reshape(cand["cut"], (-1, 2)) * [pw, ph] - spot) @ np.linalg.inv(A).T + centre)
+    if not polys: polys = [np.array([[-tw, -th], [tw, -th], [tw, th], [-tw, th]]) / 2 @ np.array([[ca, sa], [-sa, ca]]) + centre]
+    x0, y0 = np.maximum(0, np.max([p.min(0) for p in polys], 0)).astype(int).tolist()
+    x1, y1 = np.minimum(canvas.size, np.ceil(np.min([p.max(0) for p in polys], 0))).astype(int).tolist()
+    if x1 <= x0 or y1 <= y0: return
+    off = A @ ([x0, y0] - centre) + spot
     out = im.transform((x1 - x0, y1 - y0), Image.AFFINE, (*A[0], off[0], *A[1], off[1]), Image.BICUBIC)
     a = np.asarray(out, dtype=np.float32); y = a @ np.array([.299, .587, .114], np.float32)
     # position in the tile from -1 to 1
@@ -54,16 +54,23 @@ def draw(canvas, tile, cand, files, W, size=700):
     add = (cand["g"] - 1) * (y - cand["my"]) + cand["dy"] + sl[0] * u + sl[1] * v
     cb, cr = cand["db"] + sl[2] * u + sl[3] * v, cand["dr"] + sl[4] * u + sl[5] * v
     a = a + np.stack([add + 1.402 * cr, add - .344136 * cb - .714136 * cr, add + 1.772 * cb], -1)
-    mask = Image.new("L", (4 * (x1 - x0), 4 * (y1 - y0)))
-    ImageDraw.Draw(mask).polygon([((px - x0) * 4, (py - y0) * 4) for px, py in poly], fill=255)
-    canvas.paste(Image.fromarray(a.clip(0, 255).astype(np.uint8)), (x0, y0), mask.resize((x1 - x0, y1 - y0), Image.BOX))
+    mask = 1
+    for p in polys:
+        big = Image.new("L", (4 * (x1 - x0), 4 * (y1 - y0)))
+        ImageDraw.Draw(big).polygon([(x, y) for x, y in ((p - [x0, y0]) * 4).tolist()], fill=255)
+        mask = mask * (np.asarray(big.resize((x1 - x0, y1 - y0), Image.BOX), np.float32) / 255)
+    canvas.paste(Image.fromarray(a.clip(0, 255).astype(np.uint8)), (x0, y0), Image.fromarray((mask * 255 + .5).astype(np.uint8)))
+
+def ground(target, size):
+    """What tiny gaps between cut-out pieces show."""
+    return target.convert("RGB").resize((96, max(2, 96 * target.height // target.width)), Image.BOX).resize(size, Image.BILINEAR)
 
 def run(work, target, out, *opts):
     im = load(target, 1024); raw = out + ".raw"
     open(raw, "wb").write(struct.pack("<ii", *im.size) + argb(im))
     subprocess.run([CLI, "run", work + "/store.bin", raw, out + ".json", *opts], check=True); os.remove(raw)
     res = json.load(open(out + ".json")); files = json.load(open(work + "/files.json"))
-    W = int(os.environ.get("WIDTH", "1600")); canvas = Image.new("RGB", (W, round(W / res["aspect"])))
+    W = int(os.environ.get("WIDTH", "1600")); canvas = ground(im, (W, round(W / res["aspect"])))
     for t in res["tiles"]: draw(canvas, t, t["cands"][0], files, W)
     canvas.save(out, quality=92)
 
