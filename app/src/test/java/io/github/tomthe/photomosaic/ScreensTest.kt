@@ -102,15 +102,13 @@ class ScreensTest {
         shot("4_setup_few")
         rule.runOnUiThread { vm.settings = vm.settings.copy(tiles = 60) }
         until(60_000) { !vm.previewing && vm.preview!!.result.tiles.size in 50..70 }
-        // Another layout suggests another number, but only to those who haven't chosen one.
-        rule.runOnUiThread { vm.settings = vm.settings.copy(tiles = 150) }
+        // Pieces need another number. The one chosen for whole photos comes back with them.
         rule.onNodeWithText("Segments").performScrollTo().performClick()
         until(60_000) { !vm.previewing && vm.preview?.result?.ground != null && vm.previewNote == null && vm.preview!!.sharp }
         assertEquals(Style.SEGMENTS to 40, vm.settings.style to vm.settings.tiles)
         shot("4_setup_segments")
         rule.onNodeWithText("Adaptive").performClick()
-        assertEquals(150, vm.settings.tiles)
-        rule.runOnUiThread { vm.settings = vm.settings.copy(tiles = 60) }
+        assertEquals(60, vm.settings.tiles)
         until(60_000) { !vm.previewing && vm.preview!!.result.ground == null && vm.preview!!.result.tiles.size in 50..70 }
         val promised = vm.preview!!.result
         rule.onNodeWithText("Allow mirrored photos").performScrollTo()
@@ -178,7 +176,6 @@ class ScreensTest {
         // Objects have to be cut out first. What was found so far can be used at any time.
         rule.runOnUiThread { vm.useLatest(100); vm.remix(vm.projects[id]!!) }
         until(20_000) { vm.screen == Screen.Setup && !vm.previewing }
-        rule.runOnUiThread { vm.settings = vm.settings.copy(tiles = 150) }
         rule.onNodeWithText("Objects").performScrollTo().performClick()
         assertEquals(130, vm.settings.tiles)
         until(20_000) { vm.previewNote == "No objects have been found in these photos yet" }

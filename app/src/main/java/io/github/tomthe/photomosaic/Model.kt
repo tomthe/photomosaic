@@ -39,6 +39,8 @@ data class MosaicSettings(
     val albums: Set<Long> = emptySet(),
     /** Only photos of the last n years; 0 = any age. */
     val maxAgeYears: Int = 0,
+    /** What [tiles] was for other kinds of layouts, see [with]. */
+    val otherTiles: Map<Style, Int> = emptyMap(),
 ) {
     /** Pieces may be turned in any direction, whole photos would look odd. */
     val tilt get() = if (style.pieces) maxTilt else minOf(maxTilt, MOST_TILT)
@@ -49,8 +51,12 @@ data class MosaicSettings(
         style.ordinal.toFloat(), lively, whole,
     )
 
-    /** Changes the layout, and the number of tiles as well if it was left at what suited the old one. */
-    fun with(new: Style) = copy(style = new, tiles = if (tiles == style.count) new.count else tiles)
+    /** Changes the layout. Pieces need other numbers than whole photos, so each kind of layout has its own. */
+    fun with(new: Style): MosaicSettings {
+        fun kind(s: Style) = if (s.pieces) s else Style.ADAPTIVE
+        if (kind(new) == kind(style)) return copy(style = new)
+        return copy(style = new, tiles = otherTiles[kind(new)] ?: new.count, otherTiles = otherTiles + (kind(style) to tiles))
+    }
 }
 
 /** The most that rectangular photos are tilted, in degrees. */
