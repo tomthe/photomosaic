@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.Paint
+import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.Dispatchers
@@ -67,6 +68,35 @@ class LibraryTest {
         indexing.await()
         println("Mosaics while indexing: $rounds")
         assertEquals(300, Library.outdated(app, photos).size)
+    }
+
+    @Test
+    fun onlyTheLatestPhotosAreIndexed() = runBlocking {
+        FakeGallery.install(60)
+        val all = Library.query(app)
+        assertEquals(all.sortedByDescending { it.taken }, all)
+        Library.setLimit(app, 20)
+        val latest = Library.latest(all)
+        assertEquals(all.take(20), latest)
+        Library.sync(app, latest, all) {}
+        assertEquals(all.drop(20), Library.outdated(app, all))
+        Library.sync(app, Library.latest(all, 30), all) {}
+        Library.sync(app, latest, all) {}
+        assertEquals("Choosing fewer photos doesn't throw away what is there", all.drop(30), Library.outdated(app, all))
+        Library.loadLimit(app)
+        assertEquals(20, Library.limit.value)
+        assertEquals(all, Library.latest(all, 0))
+        assertEquals(all, Library.latest(all, 100))
+    }
+
+    @Test
+    fun theOriginalPhotoIsRecognised() {
+        fun id(s: String) = Library.id(Uri.parse(s))
+        assertEquals(1000000123, id("content://media/picker/0/com.android.providers.media.photopicker/media/1000000123"))
+        assertEquals(77, id("content://media/external/images/media/77"))
+        assertEquals(42, id("content://com.android.providers.media.documents/document/image%3A42"))
+        assertEquals(0, id("content://com.example.files/document/42"))
+        assertEquals(0, id("content://media/picker/0/com.example.cloud/media/abc"))
     }
 
     /** A picture without any symmetry. */
@@ -134,7 +164,7 @@ class LibraryTest {
         val s = json.decodeFromString<MosaicSettings>("""{"style":"GRID","tiles":90,"lines":0.7,"recolor":0.2,"maxTilt":5.0,"variation":0.1,"mirror":false,"maxUses":2,"zoom":1.5,"lively":0.4,"albums":[3],"maxAgeYears":1}""")
         assertEquals(MosaicSettings(Style.GRID, 90, .7f, .2f, 5f, .1f, false, 2, .4f, .4f, setOf(3), 1), s)
         val r = json.decodeFromString<MosaicResult>("""{"aspect":1.5,"tiles":[{"cx":0.5,"cy":0.33,"w":1.0,"h":0.66,"a":0.0,"poly":[],"cands":[{"id":7,"x":0.5,"y":0.5,"s":0.9,"t":0.0,"m":0,"g":1.1,"my":100.0,"dy":3.0,"db":1.0,"dr":-1.0,"e":50.0}]}]}""")
-        assertEquals(21, r.tiles[0].pack().size)
+        assertEquals(22, r.tiles[0].pack().size)
         assertEquals(false, r.overlapping)
     }
 }

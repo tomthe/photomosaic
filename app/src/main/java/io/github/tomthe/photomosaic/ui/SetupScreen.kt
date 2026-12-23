@@ -31,6 +31,7 @@ import kotlin.math.roundToInt
 
 /** The fewer tiles there are, the more a single one matters. */
 private val TILES = (1..20) + (22..40 step 2) + (45..100 step 5) + (110..300 step 10)
+private const val FEWEST_PIECES = 10
 
 @Composable
 fun SetupScreen(vm: MainViewModel) {
@@ -39,6 +40,7 @@ fun SetupScreen(vm: MainViewModel) {
     val usable = remember(vm.photos, s.albums, s.maxAgeYears) { Library.select(vm.photos, s).size }
     var spot by remember { mutableFloatStateOf(.1f) }
     var albumDialog by remember { mutableStateOf(false) }
+    var latestDialog by remember { mutableStateOf(false) }
     Scaffold(
         topBar = { BackBar("Settings", vm::back) },
         bottomBar = {
@@ -52,17 +54,19 @@ fun SetupScreen(vm: MainViewModel) {
             Column {
                 Picture(vm, target, spot, Modifier.height(pictureHeight))
                 HorizontalDivider()
-                Settings(vm, usable, spot, { spot = it }) { albumDialog = true }
+                Settings(vm, usable, spot, { spot = it }, { latestDialog = true }) { albumDialog = true }
             }
         }
     }
     if (albumDialog) AlbumDialog(vm) { albumDialog = false }
+    if (latestDialog) LatestDialog(vm) { latestDialog = false }
 }
 
 /** The mosaic as it would become, or the original, with the important areas. */
 @Composable
 private fun Picture(vm: MainViewModel, target: Bitmap, spot: Float, modifier: Modifier) {
     var original by remember { mutableStateOf(false) }
+    val s = vm.settings
     val preview = vm.preview
     val picture = remember(target, preview, original) { (if (original || preview == null) target else preview.sketch).asImageBitmap() }
     val focus by rememberUpdatedState(vm.focus)
@@ -88,24 +92,33 @@ private fun Picture(vm: MainViewModel, target: Bitmap, spot: Float, modifier: Mo
                 }
             }
         }
+        val searching = vm.searching
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 when {
+                    searching != null -> "${searching.stage} in your photos: ${percent(searching.fraction)}. Only needed once."
                     vm.previewing -> "Choosing photos"
                     preview == null -> vm.previewNote ?: ""
-                    else -> vm.previewNote ?: "${preview.result.tiles.size} of ${preview.photos} photos, chosen in ${seconds(preview.millis)}"
+                    vm.previewNote != null -> vm.previewNote!!
+                    s.style.pieces -> "${preview.result.tiles.size} pieces of ${number(preview.photos)} photos, chosen in ${seconds(preview.millis)}"
+                    else -> "${preview.result.tiles.size} of ${number(preview.photos)} photos, chosen in ${seconds(preview.millis)}"
                 },
                 Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
             )
             FilterChip(original, { original = !original }, { Text("Original") })
         }
-        Box(Modifier.fillMaxWidth().height(4.dp)) { if (vm.previewing) LinearProgressIndicator(Modifier.fillMaxWidth()) }
+        Box(Modifier.fillMaxWidth().height(4.dp)) {
+            if (searching != null) LinearProgressIndicator({ searching.fraction }, Modifier.fillMaxWidth())
+            else if (vm.previewing) LinearProgressIndicator(Modifier.fillMaxWidth())
+        }
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Settings(vm: MainViewModel, usable: Int, spot: Float, setSpot: (Float) -> Unit, chooseAlbums: () -> Unit) {
+private fun Settings(
+    vm: MainViewModel, usable: Int, spot: Float, setSpot: (Float) -> Unit, chooseLatest: () -> Unit, chooseAlbums: () -> Unit,
+) {
     val s = vm.settings
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), Arrangement.spacedBy(20.dp)) {
         Column {
@@ -116,18 +129,25 @@ private fun Settings(vm: MainViewModel, usable: Int, spot: Float, setSpot: (Floa
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text("Layout", style = MaterialTheme.typography.titleMedium)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Style.entries.forEach { FilterChip(s.style == it, { vm.settings = s.copy(style = it) }, { Text(it.label) }) }
+                Style.entries.forEach { FilterChip(s.style == it, { vm.settings = s.with(it) }, { Text(it.label) }) }
             }
             Text(s.style.hint, style = MaterialTheme.typography.bodySmall)
         }
-        Setting("Tiles", "${s.tiles}", TILES.indexOfFirst { it >= s.tiles }.toFloat(), 0f..TILES.lastIndex.toFloat(), "Left: large photos that are easy to recognise. Right: the picture gets more exact.") {
-            vm.settings = s.copy(tiles = TILES[it.roundToInt()])
+        val counts = if (s.style.pieces) TILES.filter { it >= FEWEST_PIECES } else TILES
+        val hint = if (s.style.pieces) "Left: large pieces that are easy to recognise. Right: the picture gets more exact. Gaps may need a few more."
+        else "Left: large photos that are easy to recognise. Right: the picture gets more exact."
+        Setting(if (s.style.pieces) "Pieces" else "Tiles", "${s.tiles}", counts.indexOfFirst { it >= s.tiles }.toFloat(), 0f..counts.lastIndex.toFloat(), hint) {
+            vm.settings = s.copy(tiles = counts[it.roundToInt()])
         }
-        if (s.style != Style.GRID) Setting("Variety of tile sizes", percent(s.variation), s.variation, 0f..1f) { vm.settings = s.copy(variation = it) }
-        Setting("Match contrast lines", percent(s.lines), s.lines, 0f..1f, "Left: accurate colours. Right: edges in the right place.") { vm.settings = s.copy(lines = it) }
+        if (s.style != Style.GRID) Setting(if (s.style.pieces) "Variety of sizes" else "Variety of tile sizes", percent(s.variation), s.variation, 0f..1f) { vm.settings = s.copy(variation = it) }
+        Setting(
+            "Match contrast lines", percent(s.lines), s.lines, 0f..1f,
+            if (s.style.pieces) "Left: pieces keep the outline they have in their photo. Right: they are cut off at the lines of the picture."
+            else "Left: accurate colours. Right: edges in the right place.",
+        ) { vm.settings = s.copy(lines = it) }
         Setting("Recolour photos", if (s.recolor < .01f) "Off" else percent(s.recolor), s.recolor, 0f..1f, "Shifts brightness, contrast and tint towards the picture.") { vm.settings = s.copy(recolor = it) }
         Setting("Tilt", "up to ${s.maxTilt.roundToInt()}°", s.maxTilt, 0f..25f) { vm.settings = s.copy(maxTilt = it.roundToInt().toFloat()) }
-        Setting("Keep photos whole", percent(s.whole), s.whole, 0f..1f, "Left: photos are cut to fit better. Right: more of each photo stays visible.") { vm.settings = s.copy(whole = it) }
+        if (!s.style.pieces) Setting("Keep photos whole", percent(s.whole), s.whole, 0f..1f, "Left: photos are cut to fit better. Right: more of each photo stays visible.") { vm.settings = s.copy(whole = it) }
         Setting("Uses per photo", if (s.maxUses == 1) "once" else "up to ${s.maxUses}×", s.maxUses.toFloat(), 1f..10f, "Repeats keep their distance. Near-identical shots count as one photo.") { vm.settings = s.copy(maxUses = it.roundToInt()) }
         Setting("Prefer photos with content", percent(s.lively), s.lively, 0f..1f, "Avoids plain skies and walls.") { vm.settings = s.copy(lively = it) }
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -135,13 +155,14 @@ private fun Settings(vm: MainViewModel, usable: Int, spot: Float, setSpot: (Floa
         }
 
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("Photos to use: $usable", style = MaterialTheme.typography.titleMedium)
+            Text("Photos to use: ${number(usable)}", style = MaterialTheme.typography.titleMedium)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(0 to "Any age", 1 to "Last year", 3 to "3 years", 10 to "10 years").forEach { (y, n) ->
                     FilterChip(s.maxAgeYears == y, { vm.settings = s.copy(maxAgeYears = y) }, { Text(n) })
                 }
             }
             OutlinedButton(chooseAlbums) { Text(if (s.albums.isEmpty()) "All albums" else "${s.albums.size} albums selected") }
+            if (canChooseLatest(vm)) OutlinedButton(chooseLatest) { Text(whichPhotos(vm)) }
         }
     }
 }

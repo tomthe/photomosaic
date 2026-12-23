@@ -20,7 +20,7 @@ constexpr int REFINE = 22;                         // attempts to improve the pl
 constexpr float ENLARGE = 78;                      // largest scale from the photo in the index to a mosaic of 10 megapixels
 constexpr float MAIN = .65f, GAPS = .85f;          // shares of the pieces that are used before gaps are filled, and after
 constexpr float WIDE = .01f;                       // radius of gaps that catch the eye, as a fraction of the picture's size
-constexpr float WRONG = 1600;                      // squared difference that calls for a correction
+constexpr float WRONG = 200;                       // squared difference that calls for a correction
 constexpr float EMPTY = 1000;                      // and what a place without a piece counts there
 
 // What things cost, in squared differences per pixel.

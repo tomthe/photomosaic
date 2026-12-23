@@ -255,7 +255,7 @@ fun ResultScreen(vm: MainViewModel, id: String) {
                 listOfNotNull(
                     "${tiles(project.tileCount)}, ${project.settings.style.label.lowercase()}",
                     mosaic?.let { "${it.width} × ${it.height} pixels" },
-                    "Chosen from ${project.photos} photos in ${seconds(project.matchMillis)}".takeIf { project.matchMillis > 0 },
+                    "Chosen from ${number(project.photos)} photos in ${seconds(project.matchMillis)}".takeIf { project.matchMillis > 0 },
                     "Drawn in ${seconds(project.drawMillis)}".takeIf { project.drawMillis > 0 },
                 ).joinToString("\n"),
             )

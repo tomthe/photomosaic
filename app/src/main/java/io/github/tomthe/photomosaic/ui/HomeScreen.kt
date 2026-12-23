@@ -22,7 +22,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -65,7 +68,7 @@ fun HomeScreen(vm: MainViewModel, askPermission: () -> Unit) {
             GridCells.Adaptive(160.dp), Modifier.fillMaxSize().padding(pad), contentPadding = PaddingValues(16.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            item(span = { GridItemSpan(maxLineSpan) }) { if (vm.hasAccess) IndexCard() else PermissionCard(askPermission) }
+            item(span = { GridItemSpan(maxLineSpan) }) { if (vm.hasAccess) IndexCard(vm) else PermissionCard(askPermission) }
             if (projects.isEmpty() && vm.hasAccess) item(span = { GridItemSpan(maxLineSpan) }) {
                 Text(
                     "Choose or draw a picture and it will be rebuilt from your own photos.",
@@ -90,19 +93,25 @@ private fun PermissionCard(ask: () -> Unit) = Card {
 }
 
 @Composable
-private fun IndexCard() {
+private fun IndexCard(vm: MainViewModel) {
     val s by Library.index.collectAsState()
+    var choosing by remember { mutableStateOf(false) }
     Card {
         Column(Modifier.fillMaxWidth().padding(16.dp), Arrangement.spacedBy(8.dp)) {
             if (s.running) {
-                Text("Indexing photos: ${s.done} of ${s.total}", style = MaterialTheme.typography.titleSmall)
+                Text("Indexing photos: ${number(s.done)} of ${number(s.total)}", style = MaterialTheme.typography.titleSmall)
                 LinearProgressIndicator({ s.done.toFloat() / s.total.coerceAtLeast(1) }, Modifier.fillMaxWidth())
                 Text("Only needed once. Queued mosaics start afterwards.", style = MaterialTheme.typography.bodySmall)
             } else {
-                Text(if (s.total == 0) "Checking your library" else "${s.total} photos ready", style = MaterialTheme.typography.titleSmall)
+                Text(if (s.total == 0) "Checking your library" else "${number(s.total)} photos ready", style = MaterialTheme.typography.titleSmall)
+            }
+            if (canChooseLatest(vm)) Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(whichPhotos(vm), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                TextButton({ choosing = true }) { Text("Change") }
             }
         }
     }
+    if (choosing) LatestDialog(vm) { choosing = false }
 }
 
 @Composable

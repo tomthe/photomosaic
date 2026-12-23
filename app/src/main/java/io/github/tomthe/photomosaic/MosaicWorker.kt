@@ -17,6 +17,9 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -29,14 +32,18 @@ class MosaicWorker(context: Context, params: WorkerParameters) : CoroutineWorker
 
     override suspend fun doWork(): Result = withContext(Dispatchers.Default) { exclusive.withLock { work() } }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     private suspend fun work(): Result {
         // Only one worker runs at a time, so a job still marked as running was left behind by an earlier one.
         projects.all.value.filter { it.status == Status.RUNNING }.forEach { p -> projects.update(p.id) { it.copy(status = Status.QUEUED) } }
         if (!Library.hasFullAccess(app)) return Result.success()
-        val photos = Library.query(app)
-        if (projects.nextQueued() != null || Library.outdated(app, photos).size > 20) foreground("Preparing", -1f)
-        try {
-            Library.sync(app, photos) { foreground("Indexing photos", it) }
+        val all = Library.query(app)
+        if (projects.nextQueued() != null || Library.outdated(app, Library.latest(all)).size > 20) foreground("Preparing", -1f)
+        val photos = try {
+            // Starts again if the user asks for more or fewer photos meanwhile.
+            Library.limit.mapLatest { n ->
+                Library.latest(all, n).also { photos -> Library.sync(app, photos, all) { foreground("Indexing photos", it) } }
+            }.first()
         } catch (e: SecurityException) {
             Log.w("Mosaic", "Photo access withdrawn", e)
             return Result.success()  // the queue waits until access is back
@@ -58,11 +65,13 @@ class MosaicWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             if (result == null) {
                 report(p, "Matching photos", 0f)
                 val target = checkNotNull(BitmapFactory.decodeFile(projects.target(p.id).path)) { "The picture is missing" }
-                val began = System.nanoTime()
-                result = Engine.match(app, target, p.settings, p.focus, photos) { stage, f ->
+                val go = Engine.ProgressListener { stage, f ->
                     projects.progress.value = mapOf(p.id to JobProgress(stage, f))
                     !isStopped && !projects.isCancelled(p.id)
                 }
+                val found = p.settings.style != Style.SEGMENTS || Engine.findSegments(app, Library.select(photos, p.settings), go)
+                val began = System.nanoTime()
+                result = if (found) Engine.match(app, target, p.settings, p.focus, photos, p.own, go) else null
                 if (result == null) {
                     if (isStopped) throw CancellationException("stopped")
                     return  // deleted while running

@@ -19,6 +19,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicInteger
@@ -36,6 +37,20 @@ data class IndexState(val total: Int = 0, val done: Int = 0, val running: Boolea
 object Library {
     val index = MutableStateFlow(IndexState())
 
+    /** The app only deals with this many of the latest photos, 0 = all. Raising it is what costs time and storage. */
+    val limit: StateFlow<Int> get() = chosenLimit
+    private val chosenLimit = MutableStateFlow(0)
+
+    private fun prefs(context: Context) = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+    fun loadLimit(context: Context) { chosenLimit.value = prefs(context).getInt("latest", 0) }
+    fun setLimit(context: Context, count: Int) {
+        prefs(context).edit().putInt("latest", count).apply()
+        chosenLimit.value = count
+    }
+
+    /** What the limit leaves of the photos on the device. */
+    fun latest(all: List<Photo>, count: Int = limit.value) = if (count in 1..<all.size) all.take(count) else all
+
     fun uri(id: Long): Uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
 
     val permission =
@@ -44,7 +59,17 @@ object Library {
     /** False as well when only selected photos were shared with the app. */
     fun hasFullAccess(context: Context) = context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
 
-    /** Every photo on the device except mosaics saved by this app. */
+    /**
+     * The MediaStore id of a picture that was chosen with the photo picker or in a file dialog, 0 if its address doesn't
+     * tell.
+     */
+    fun id(uri: Uri): Long = when (uri.authority) {
+        MediaStore.AUTHORITY -> uri.lastPathSegment
+        "com.android.providers.media.documents" -> uri.lastPathSegment?.substringAfter("image:")
+        else -> null
+    }?.toLongOrNull() ?: 0
+
+    /** Every photo on the device except mosaics saved by this app, the latest first. */
     fun query(context: Context): List<Photo> {
         val m = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
         val columns = arrayOf(
@@ -61,7 +86,7 @@ object Library {
                 result += Photo(c.getLong(0), modified, taken, c.getLong(3), album)
             }
         }
-        return result
+        return result.sortedByDescending { it.taken }
     }
 
     fun albums(photos: List<Photo>) = photos.groupBy { it.albumId }
@@ -150,9 +175,10 @@ object Library {
         return photos.filter { known[it.id] != it.modified }
     }
 
-    suspend fun sync(context: Context, photos: List<Photo>, onProgress: suspend (Float) -> Unit) {
+    /** Brings the index up to date for [photos], the first ones first. Only what isn't in [present] any more is removed. */
+    suspend fun sync(context: Context, photos: List<Photo>, present: List<Photo> = photos, onProgress: suspend (Float) -> Unit) {
         val handle = Engine.handle(context)
-        if (hasFullAccess(context)) Engine.retain(handle, LongArray(photos.size) { photos[it].id })
+        if (hasFullAccess(context)) Engine.retain(handle, LongArray(present.size) { present[it].id })
         val todo = outdated(context, photos)
         val before = photos.size - todo.size
         index.value = IndexState(photos.size, before, todo.isNotEmpty())

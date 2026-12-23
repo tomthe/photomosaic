@@ -22,15 +22,23 @@ object Engine {
         return handle
     }
 
-    /** Chooses the photos for a mosaic; null if [go] returned false. */
+    /**
+     * Looks for the pieces that [Style.SEGMENTS] is made of in photos that haven't been searched yet. Takes about a
+     * thousandth of a second per photo. False if [go] stopped it; what was found until then is kept.
+     */
+    fun findSegments(context: Context, photos: List<Photo>, go: ProgressListener) =
+        findAreas(handle(context), LongArray(photos.size) { photos[it].id }, go)
+
+    /** Chooses the photos for a mosaic; null if [go] returned false. [own] is the photo that the target shows, or 0. */
     fun match(
-        context: Context, target: Bitmap, settings: MosaicSettings, focus: List<FocusSpot>, photos: List<Photo>, go: ProgressListener,
+        context: Context, target: Bitmap, settings: MosaicSettings, focus: List<FocusSpot>, photos: List<Photo>, own: Long = 0,
+        go: ProgressListener,
     ): MosaicResult? {
         val allowed = Library.select(photos, settings)
         check(allowed.isNotEmpty()) { "No photos match the chosen albums and age" }
         val text = generate(
             handle(context), Library.pixels(target), target.width, target.height, settings.engineParams(),
-            focus.flatMap { listOf(it.x, it.y, it.r) }.toFloatArray(), LongArray(allowed.size) { allowed[it].id }, go,
+            focus.flatMap { listOf(it.x, it.y, it.r) }.toFloatArray(), LongArray(allowed.size) { allowed[it].id }, own, go,
         ) ?: return null
         check(!text.startsWith("!")) { text.drop(1) }
         return json.decodeFromString<MosaicResult>(text)
@@ -40,9 +48,10 @@ object Engine {
     external fun add(handle: Long, id: Long, mtime: Long, pixels: IntArray?, width: Int, height: Int): Boolean
     external fun entries(handle: Long): LongArray
     external fun retain(handle: Long, ids: LongArray)
+    private external fun findAreas(handle: Long, ids: LongArray, listener: ProgressListener): Boolean
     private external fun generate(
         handle: Long, pixels: IntArray, width: Int, height: Int, params: FloatArray, focus: FloatArray,
-        allowed: LongArray, listener: ProgressListener,
+        allowed: LongArray, own: Long, listener: ProgressListener,
     ): String?
 
     /**

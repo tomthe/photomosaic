@@ -5,12 +5,17 @@ import kotlinx.serialization.json.Json
 
 val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
-/** Order matches enum Style in engine.h. */
-enum class Style(val label: String, val hint: String) {
-    ADAPTIVE("Adaptive", "Rectangles, large where a photo fits well and small around detail"),
-    GRID("Grid", "Classic mosaic with equal tiles"),
-    POLYGONS("Polygons", "Tile borders follow the outlines of the picture"),
-    COLLAGE("Collage", "Overlapping, tilted photos"),
+/** Order matches enum Style in engine.h. [count] is a number of tiles that suits the layout. */
+enum class Style(val label: String, val hint: String, val count: Int) {
+    ADAPTIVE("Adaptive", "Rectangles, large where a photo fits well and small around detail", 150),
+    GRID("Grid", "Classic mosaic with equal tiles", 150),
+    POLYGONS("Polygons", "Tile borders follow the outlines of the picture", 150),
+    COLLAGE("Collage", "Overlapping, tilted photos", 150),
+    SEGMENTS("Segments", "Large areas of photos, such as sky, walls or clothes, that have the shapes of the picture", 40),
+    ;
+
+    /** Made of pieces with an outline of their own instead of tiles that share the picture among them. */
+    val pieces get() = this >= SEGMENTS
 }
 
 @Serializable
@@ -36,6 +41,9 @@ data class MosaicSettings(
         tiles.toFloat(), recolor, lines, maxTilt, variation, if (mirror) 1f else 0f, maxUses.toFloat(),
         style.ordinal.toFloat(), lively, whole,
     )
+
+    /** Changes the layout, and the number of tiles as well if it was left at what suited the old one. */
+    fun with(new: Style) = copy(style = new, tiles = if (tiles == style.count) new.count else tiles)
 }
 
 /** Important area; position and radius are fractions of the picture width. */
@@ -53,6 +61,8 @@ data class Project(
     val aspect: Float,
     val settings: MosaicSettings,
     val focus: List<FocusSpot> = emptyList(),
+    /** The photo this picture was taken from, it isn't used in the mosaic; 0 if unknown. */
+    val own: Long = 0,
     val status: Status = Status.QUEUED,
     val error: String? = null,
     /** 0 until the photos have been chosen. From then on the mosaic can be looked at. */
@@ -68,15 +78,20 @@ data class Project(
  * A photo placed in a tile: photo = (x, y) + scale * R(t) * M * tile, M mirroring x if m = 1. x and y are
  * fractions of the photo's width and height, s is the crop width as a fraction of the photo width.
  * g, my, dy, db, dr describe the recolouring in YCbCr: contrast around the brightness my, then a shift. sl holds
- * what is added towards the edges of the tile: Y to the right, Y to the bottom, the same for Cb and Cr.
+ * what is added towards the edges of the tile: Y to the right, Y to the bottom, the same for Cb and Cr. If only a
+ * piece of the photo is shown, cut is its outline in the mosaic as x, y pairs.
  */
 @Serializable
 data class Placement(
     val id: Long, val x: Float, val y: Float, val s: Float, val t: Float, val m: Int,
     val g: Float, val my: Float, val dy: Float, val db: Float, val dr: Float, val sl: List<Float> = List(6) { 0f }, val e: Float,
+    val cut: List<Float> = emptyList(),
 )
 
-/** Lengths are fractions of the mosaic width, a is the tile's rotation in radians. */
+/**
+ * Lengths are fractions of the mosaic width, a is the tile's rotation in radians. poly is the outline of the tile if it
+ * isn't a rectangle. For pieces of photos it is what hides them outside, if there is something.
+ */
 @Serializable
 data class ResultTile(
     val cx: Float, val cy: Float, val w: Float, val h: Float, val a: Float,
@@ -85,19 +100,23 @@ data class ResultTile(
     val chosen get() = cands[pick]
 
     /** Tile with candidate [p] as expected by jni.cpp. */
-    fun pack(p: Placement = chosen) =
-        floatArrayOf(cx, cy, w, h, a, p.x, p.y, p.s, p.t, p.m.toFloat(), p.g, p.my, p.dy, p.db, p.dr) + p.sl + poly
+    fun pack(p: Placement = chosen): FloatArray {
+        val numbers = floatArrayOf(cx, cy, w, h, a, p.x, p.y, p.s, p.t, p.m.toFloat(), p.g, p.my, p.dy, p.db, p.dr) + p.sl
+        return if (p.cut.isEmpty()) numbers + poly.size / 2f + poly else numbers + p.cut.size / 2f + p.cut + poly
+    }
 
-    /** Outline as x, y pairs. */
-    fun outline(): List<Float> {
+    /** Outline as x, y pairs. A piece may be hidden in part, see [poly]. */
+    fun outline(p: Placement = chosen): List<Float> {
+        if (p.cut.isNotEmpty()) return p.cut
         if (poly.isNotEmpty()) return poly
         val c = kotlin.math.cos(a); val s = kotlin.math.sin(a)
         return listOf(-w / 2 to -h / 2, w / 2 to -h / 2, w / 2 to h / 2, -w / 2 to h / 2)
             .flatMap { (x, y) -> listOf(cx + c * x - s * y, cy + s * x + c * y) }
     }
 
-    fun contains(x: Float, y: Float): Boolean {
-        val p = outline()
+    fun contains(x: Float, y: Float) = inside(outline(), x, y) && (chosen.cut.isEmpty() || poly.isEmpty() || inside(poly, x, y))
+
+    private fun inside(p: List<Float>, x: Float, y: Float): Boolean {
         val n = p.size / 2
         var inside = false
         var j = n - 1
@@ -110,13 +129,18 @@ data class ResultTile(
     }
 }
 
+/** The picture in a few pixels, [w] in a row. */
 @Serializable
-data class MosaicResult(val aspect: Float, val tiles: List<ResultTile>) {
-    /** Photos of a collage lie on top of each other, the tiles of the other styles side by side. */
-    val overlapping by lazy { tiles.all { it.poly.isEmpty() } && tiles.sumOf { it.w.toDouble() * it.h } * aspect > 1.01 }
+data class Ground(val w: Int, val px: List<Int>)
+
+/** [ground] is what the tiny gaps between pieces of photos show. */
+@Serializable
+data class MosaicResult(val aspect: Float, val tiles: List<ResultTile>, val ground: Ground? = null) {
+    /** Pieces and the photos of a collage lie on top of each other, the tiles of the other styles side by side. */
+    val overlapping by lazy { ground != null || tiles.all { it.poly.isEmpty() } && tiles.sumOf { it.w.toDouble() * it.h } * aspect > 1.01 }
 
     /** Whether the tiles are so large that the thumbnails in the index look blurred in them. */
-    val large get() = tiles.size <= 60
+    val large get() = tiles.size <= if (ground != null) 150 else 60
 
     /** Topmost tile at a position given in fractions of the width. */
     fun tileAt(x: Float, y: Float) = tiles.indexOfLast { it.contains(x, y) }

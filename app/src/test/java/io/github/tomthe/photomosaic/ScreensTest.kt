@@ -97,6 +97,16 @@ class ScreensTest {
         shot("4_setup_few")
         rule.runOnUiThread { vm.settings = vm.settings.copy(tiles = 60) }
         until(60_000) { !vm.previewing && vm.preview!!.result.tiles.size in 50..70 }
+        // Another layout suggests another number, but only to those who haven't chosen one.
+        rule.runOnUiThread { vm.settings = vm.settings.copy(tiles = 150) }
+        rule.onNodeWithText("Segments").performScrollTo().performClick()
+        until(60_000) { !vm.previewing && vm.preview?.result?.ground != null && vm.previewNote == null && vm.preview!!.sharp }
+        assertEquals(Style.SEGMENTS to 40, vm.settings.style to vm.settings.tiles)
+        shot("4_setup_segments")
+        rule.onNodeWithText("Adaptive").performClick()
+        assertEquals(150, vm.settings.tiles)
+        rule.runOnUiThread { vm.settings = vm.settings.copy(tiles = 60) }
+        until(60_000) { !vm.previewing && vm.preview!!.result.ground == null && vm.preview!!.result.tiles.size in 50..70 }
         val promised = vm.preview!!.result
         rule.onNodeWithText("Allow mirrored photos").performScrollTo()
         shot("5_setup_lower")
@@ -146,6 +156,19 @@ class ScreensTest {
         rule.onNodeWithText("Chosen from 300 photos", substring = true).assertExists()
         rule.onNodeWithText("Drawn in", substring = true).assertExists()
         rule.onNodeWithText("Close").performClick()
+
+        // The app can be restricted to the latest photos.
+        rule.runOnUiThread { while (vm.screen != Screen.Home) vm.back() }
+        rule.onNodeWithText("All 300 photos on this phone").assertExists()
+        rule.onNodeWithText("Change").performClick()
+        rule.onNodeWithContentDescription("Number of photos").performSemanticsAction(SemanticsActions.SetProgress) { it(0f) }
+        rule.onNodeWithText("The latest 100 photos").assertExists()
+        shot("13_latest")
+        rule.onNodeWithText("Use these").performClick()
+        rule.onNodeWithText("The latest 100 of 300 photos").assertExists()
+        assertEquals(vm.library.take(100), vm.photos)
+        rule.runOnUiThread { vm.useLatest(0) }
+        assertEquals(300, vm.photos.size)
 
         // While photos are being indexed, the preview makes do with those that are ready.
         runBlocking { Library.sync(app, vm.photos.take(100)) {} }

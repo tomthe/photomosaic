@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.RectF
 import android.net.Uri
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -39,6 +40,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val screen get() = stack.last()
 
     var message by mutableStateOf<String?>(null)
+    /** All photos on the device, and those of them that may be used, see [useLatest]. The latest come first. */
+    var library by mutableStateOf<List<Photo>>(emptyList())
+        private set
     var photos by mutableStateOf<List<Photo>>(emptyList())
         private set
     var hasAccess by mutableStateOf(Library.hasFullAccess(app))
@@ -48,6 +52,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var source by mutableStateOf<Bitmap?>(null)
     var target by mutableStateOf<Bitmap?>(null)
         private set
+    /** Ids of the photos they were taken from, 0 if unknown. */
+    private var sourceId = 0L
+    private var own by mutableLongStateOf(0)
     var focus by mutableStateOf<List<FocusSpot>>(emptyList())
 
     /** The mosaic as it would become with the current settings, see [keepPreview]. */
@@ -55,12 +62,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var previewing by mutableStateOf(false)
         private set
+    /** What takes longer than usual before there can be a preview, and how much of it is done. */
+    var searching by mutableStateOf<JobProgress?>(null)
+        private set
     /** Why there is no complete preview. */
     var previewNote by mutableStateOf<String?>(null)
         private set
-    private data class Wish(val target: Bitmap?, val settings: MosaicSettings, val focus: List<FocusSpot>, val photos: List<Photo>)
+    private data class Wish(val target: Bitmap?, val own: Long, val settings: MosaicSettings, val focus: List<FocusSpot>, val photos: List<Photo>)
     private var previewOf: Wish? = null
-    private val wish get() = Wish(target, settings, focus, photos)
+    /** Whether some photos haven't been searched for pieces yet. */
+    @Volatile private var searchLeft = false
+    private val wish get() = Wish(target, own, settings, focus, photos)
 
     private val prefs = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
     var settings by mutableStateOf(
@@ -77,14 +89,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         hasAccess = Library.hasFullAccess(app)
         if (!hasAccess) return
         viewModelScope.launch {
-            photos = withContext(Dispatchers.IO) { Library.query(app) }
+            library = withContext(Dispatchers.IO) { Library.query(app) }
+            photos = Library.latest(library)
             MosaicWorker.start(app)
         }
     }
 
+    /** From now on only the latest [count] photos are used, 0 = all. */
+    fun useLatest(count: Int) {
+        if (count == Library.limit.value) return
+        Library.setLimit(getApplication(), count)
+        photos = Library.latest(library)
+        MosaicWorker.start(getApplication())
+    }
+
     fun pick(uri: Uri) = viewModelScope.launch {
         val b = withContext(Dispatchers.IO) { runCatching { Library.decode(Library.source(getApplication(), uri), 2048) } }
-        b.onSuccess { source = it; open(Screen.Crop) }.onFailure { message = "This picture can't be opened" }
+        b.onSuccess { source = it; sourceId = Library.id(uri); open(Screen.Crop) }.onFailure { message = "This picture can't be opened" }
     }
 
     fun useCrop(r: RectF) {
@@ -93,16 +114,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val y = (r.top * s.height).roundToInt().coerceIn(0, s.height - 1)
         val w = (r.width() * s.width).roundToInt().coerceIn(1, s.width - x)
         val h = (r.height() * s.height).roundToInt().coerceIn(1, s.height - y)
-        setTarget(Bitmap.createBitmap(s, x, y, w, h))
+        setTarget(Bitmap.createBitmap(s, x, y, w, h), sourceId)
     }
 
-    fun setTarget(full: Bitmap) = viewModelScope.launch {
+    fun setTarget(full: Bitmap, photo: Long = 0) = viewModelScope.launch {
         val (b, faces) = withContext(Dispatchers.Default) {
             val k = TARGET_SIZE / maxOf(full.width, full.height)
             val b = if (k < 1) Bitmap.createScaledBitmap(full, (full.width * k).roundToInt().coerceAtLeast(1), (full.height * k).roundToInt().coerceAtLeast(1), true) else full
             b to Faces.find(b)
         }
         target = b
+        own = photo
         focus = faces
         preview = null
         open(Screen.Setup)
@@ -118,13 +140,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             previewOf = null
             if (w.target == null || w.photos.isEmpty()) return@collectLatest
+            var patience = 4_000L
             while (true) {
                 previewing = true
                 try {
                     delay(120)  // while a slider is moving
-                    if (makePreview(w, w.target)) previewOf = w
+                    if (makePreview(w, w.target, patience)) previewOf = w
                 } finally {
                     previewing = false
+                    searching = null
+                }
+                if (previewOf == null && !indexing && searchLeft) {  // go on searching, longer than before
+                    patience *= 3
+                    continue
                 }
                 sharpen()
                 if (previewOf != null || !indexing) break
@@ -140,25 +168,31 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (preview === p) preview = Preview(p.result, b, p.photos, p.millis, sharp = true)
     }
 
-    /** Returns whether the whole library took part. */
-    private suspend fun makePreview(w: Wish, target: Bitmap): Boolean {
+    /** Returns whether the whole library took part. If pieces have to be found first, that stops after [patience] ms. */
+    private suspend fun makePreview(w: Wish, target: Bitmap, patience: Long): Boolean {
         val app = getApplication<App>()
         var complete = false
         try {
             preview = withContext(Dispatchers.Default) {
                 complete = Library.outdated(app, w.photos).isEmpty()
+                val until = System.currentTimeMillis() + patience
+                searchLeft = w.settings.style == Style.SEGMENTS && !Engine.findSegments(app, Library.select(w.photos, w.settings)) { stage, f ->
+                    searching = JobProgress(stage, f)
+                    isActive && System.currentTimeMillis() < until
+                }
+                complete = complete && !searchLeft
                 val began = System.nanoTime()
-                val result = Engine.match(app, target, w.settings, w.focus, w.photos) { _, _ -> isActive }
+                val result = Engine.match(app, target, w.settings, w.focus, w.photos, w.own) { _, _ -> isActive }
                 ensureActive()
                 val millis = (System.nanoTime() - began) / 1_000_000
                 Preview(result!!, Renderer(app).sketch(result, SKETCH), Library.select(w.photos, w.settings).size, millis)
             }
-            previewNote = if (complete) null else "Made from the photos indexed so far"
+            previewNote = if (complete) null else "Made from the photos ${if (searchLeft) "searched" else "indexed"} so far"
         } catch (e: CancellationException) {  // is an IllegalStateException, too
             throw e
         } catch (e: IllegalStateException) {
             preview = null
-            previewNote = if (complete) e.message else "Waiting for the first photos to be indexed"
+            previewNote = if (complete || searchLeft) e.message else "Waiting for the first photos to be indexed"
         }
         return complete
     }
@@ -166,10 +200,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun enqueue() {
         val t = target ?: return
         prefs.edit().putString("last", json.encodeToString(MosaicSettings.serializer(), settings)).apply()
-        val (s, f) = settings to focus
+        val (s, f, o) = Triple(settings, focus, own)
         val ready = preview.takeIf { previewOf == wish }
         viewModelScope.launch {
-            withContext(Dispatchers.IO) { projects.create(t, s, f, ready) }
+            withContext(Dispatchers.IO) { projects.create(t, s, f, ready, o) }
             MosaicWorker.start(getApplication())
         }
         home()
@@ -180,6 +214,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         target = withContext(Dispatchers.IO) { android.graphics.BitmapFactory.decodeFile(projects.target(p.id).path) } ?: return@launch
         settings = p.settings
         focus = p.focus
+        own = p.own
         preview = null
         open(Screen.Setup)
     }

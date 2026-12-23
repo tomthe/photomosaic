@@ -2,6 +2,7 @@ package io.github.tomthe.photomosaic
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.RectF
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.work.ListenableWorker
@@ -47,7 +48,8 @@ class PipelineTest {
             val p = app.projects[j.id]!!
             val style = j.settings.style
             assertEquals("$style: ${p.error}", Status.DONE, p.status)
-            assertTrue("$style has ${p.tileCount} tiles", p.tileCount in 65..95)
+            // Pieces are only added as long as they improve something, and there isn't much to improve in this picture.
+            assertTrue("$style has ${p.tileCount} tiles", p.tileCount in (if (style.pieces) 40 else 65)..95)
             val m = BitmapFactory.decodeFile(app.projects.mosaic(j.id).path)
             assertEquals(OUTPUT_PIXELS.toDouble(), m.width.toDouble() * m.height, 2e4)
             File(System.getProperty("shots.dir")!!).apply { mkdirs() }.resolve("mosaic_$style.jpg").outputStream().use {
@@ -67,11 +69,18 @@ class PipelineTest {
         Library.sync(app, photos) {}
         val target = FakeGallery.target()
         val bottom = target.height / target.width.toFloat()
+        assertTrue(Engine.findSegments(app, photos) { _, _ -> true })
         for (style in Style.entries) for (n in listOf(1, 2, 5, 12)) {
             val r = Engine.match(app, target, MosaicSettings(style = style, tiles = n), emptyList(), photos) { _, _ -> true }!!
-            // Not every number makes an even grid.
-            assertEquals("$style", n.toDouble(), r.tiles.size.toDouble(), if (style == Style.GRID) 1.0 else 0.0)
-            for (y in 0..40) for (x in 0..40) assertTrue("$style with $n tiles has a hole", r.tileAt(.001f + x * .02495f, (.001f + y * .02495f) * bottom) >= 0)
+            val holes = (0..40).sumOf { y -> (0..40).count { x -> r.tileAt(.001f + x * .02495f, (.001f + y * .02495f) * bottom) < 0 } }
+            if (style.pieces) {
+                assertTrue("$style with ${r.tiles.size} pieces instead of $n", r.tiles.size in n / 2..n + 25)
+                assertTrue("$style with $n tiles has $holes holes", holes < 41 * 41 * .06)
+            } else {
+                // Not every number makes an even grid.
+                assertEquals("$style", n.toDouble(), r.tiles.size.toDouble(), if (style == Style.GRID) 1.0 else 0.0)
+                assertEquals("$style with $n tiles has holes", 0, holes)
+            }
             if (n == 5) assertEquals(OUTPUT_PIXELS.toDouble(), Renderer(app).draw(r).run { width.toDouble() * height }, 2e4)
         }
     }
@@ -82,13 +91,16 @@ class PipelineTest {
     @Test
     fun swappingACollagePhotoKeepsTheOnesOnTop() = swap(Style.COLLAGE)
 
+    @Test
+    fun swappingAPieceOfAPhoto() = swap(Style.SEGMENTS)
+
     private fun swap(style: Style) = runBlocking {
         FakeGallery.install(200)
         // Without tilt nothing but the overlap tells a collage from the other styles.
         val p = app.projects.create(FakeGallery.target(), MosaicSettings(tiles = 40, style = style, maxTilt = 0f), emptyList())
         work()
         val r = app.projects.result(p.id)!!
-        assertEquals(style == Style.COLLAGE, r.overlapping)
+        assertEquals(style >= Style.COLLAGE, r.overlapping)
         val renderer = Renderer(app)
         val before = renderer.draw(r, 300_000)
         val tile = r.tiles[17]
@@ -97,13 +109,46 @@ class PipelineTest {
         renderer.redraw(swapped, 17, patched)
         val a = Library.pixels(before); val b = Library.pixels(patched)
         assertArrayEquals("Differs from a full redraw", Library.pixels(renderer.draw(swapped, 300_000)), b)
-        val around = Renderer.bounds(tile, before.width.toFloat()).apply { inset(-2f, -2f) }
+        // The shadow of a piece reaches a little farther than its outline.
+        val reach = if (style.pieces) .008f * before.width else 2f
+        val around = RectF()
+        for (k in listOf(0, 3)) around.union(Renderer.bounds(tile, before.width.toFloat(), tile.cands[k]))
+        around.inset(-reach, -reach)
         val changed = a.indices.filter { a[it] != b[it] }
-        assertTrue("${changed.size} pixels changed", changed.size > 1000)
+        assertTrue("${changed.size} pixels changed", changed.size > if (style.pieces) 100 else 1000)
         assertTrue(changed.all { around.contains((it % before.width).toFloat(), (it / before.width).toFloat()) })
         if (style == Style.ADAPTIVE) assertEquals(17, r.tileAt(tile.cx, tile.cy))
         val d = difference(renderer.sketch(r, 632), before)
         assertTrue("The sketch differs by $d", d < 4)
+    }
+
+    @Test
+    fun thePictureItselfIsNotUsed() = runBlocking {
+        FakeGallery.install(120)
+        val photos = Library.query(app)
+        Library.sync(app, photos) {}
+        Engine.findSegments(app, photos) { _, _ -> true }
+        val own = photos[30].id
+        val target = Library.decode(Library.source(app, Library.uri(own)), 600)
+        for (style in listOf(Style.ADAPTIVE, Style.SEGMENTS)) {
+            fun used(own: Long) = Engine.match(app, target, MosaicSettings(style = style, tiles = 12), emptyList(), photos, own) { _, _ -> true }!!
+                .tiles.any { t -> t.cands.any { it.id == photos[30].id } }
+            assertTrue("$style", used(0))
+            assertTrue("$style", !used(own))
+        }
+    }
+
+    @Test
+    fun segmentsAreFoundOnceAndCanBeInterrupted() = runBlocking {
+        FakeGallery.install(200)
+        val photos = Library.query(app)
+        Library.sync(app, photos) {}
+        var asked = 0
+        assertEquals(false, Engine.findSegments(app, photos) { _, _ -> asked++ < 0 })
+        val seen = ArrayList<Float>()
+        assertTrue(Engine.findSegments(app, photos) { _, f -> seen.add(f) })
+        assertTrue("$seen", seen.isNotEmpty() && seen == seen.sorted())
+        assertTrue(Engine.findSegments(app, photos) { _, _ -> error("Everything has been found already") })
     }
 
     @Test

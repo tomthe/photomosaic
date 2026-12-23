@@ -1,14 +1,36 @@
 #include <jni.h>
+#include <chrono>
 #include "renderer.h"
 
 using namespace mosaic;
 #define ENGINE(name) Java_io_github_tomthe_photomosaic_Engine_##name
 
-static PhotoStore* store(jlong h) { return reinterpret_cast<PhotoStore*>(h); }
+// The photos in small, and the pieces that were found in them.
+struct Library {
+    PhotoStore pictures, areas, objects;
+    std::timed_mutex finding;  // held while areas are looked for
+
+    explicit Library(const std::string& path)
+        : pictures(path), areas(path + ".areas", PhotoStore::PIECES), objects(path + ".objects", PhotoStore::PIECES) {}
+    bool ok() const { return pictures.ok() && areas.ok() && objects.ok(); }
+};
+
+static Library* library(jlong h) { return reinterpret_cast<Library*>(h); }
+
+// Calls back to Engine.ProgressListener.
+static Progress progress(JNIEnv* env, jobject listener) {
+    const jmethodID cb = env->GetMethodID(env->GetObjectClass(listener), "onProgress", "(Ljava/lang/String;F)Z");
+    return [=](const char* stage, float f) {
+        jstring s = env->NewStringUTF(stage);
+        const bool go = env->CallBooleanMethod(listener, cb, s, f);
+        env->DeleteLocalRef(s);
+        return go && !env->ExceptionCheck();
+    };
+}
 
 extern "C" JNIEXPORT jlong JNICALL ENGINE(open)(JNIEnv* env, jobject, jstring path) {
     const char* p = env->GetStringUTFChars(path, nullptr);
-    auto* s = new PhotoStore(p);
+    auto* s = new Library(p);
     env->ReleaseStringUTFChars(path, p);
     if (!s->ok()) { delete s; return 0; }
     return reinterpret_cast<jlong>(s);
@@ -16,9 +38,9 @@ extern "C" JNIEXPORT jlong JNICALL ENGINE(open)(JNIEnv* env, jobject, jstring pa
 
 extern "C" JNIEXPORT jboolean JNICALL ENGINE(add)(JNIEnv* env, jobject, jlong h, jlong id, jlong mtime, jintArray px,
                                                   jint w, jint hgt) {
-    if (!px || env->GetArrayLength(px) < (jlong)w * hgt) return store(h)->add(id, mtime, nullptr, 0, 0);
+    if (!px || env->GetArrayLength(px) < (jlong)w * hgt) return library(h)->pictures.add(id, mtime, nullptr, 0, 0);
     jint* p = env->GetIntArrayElements(px, nullptr);
-    bool ok = store(h)->add(id, mtime, reinterpret_cast<uint32_t*>(p), w, hgt);
+    bool ok = library(h)->pictures.add(id, mtime, reinterpret_cast<uint32_t*>(p), w, hgt);
     env->ReleaseIntArrayElements(px, p, JNI_ABORT);
     return ok;
 }
@@ -26,31 +48,45 @@ extern "C" JNIEXPORT jboolean JNICALL ENGINE(add)(JNIEnv* env, jobject, jlong h,
 // Alternating id, modification time.
 extern "C" JNIEXPORT jlongArray JNICALL ENGINE(entries)(JNIEnv* env, jobject, jlong h) {
     std::vector<jlong> v;
-    for (auto& p : store(h)->snapshot()->photos()) { v.push_back(p.id); v.push_back(p.mtime); }
+    for (auto& p : library(h)->pictures.snapshot()->photos()) { v.push_back(p.id); v.push_back(p.mtime); }
     jlongArray a = env->NewLongArray((jsize)v.size());
     env->SetLongArrayRegion(a, 0, (jsize)v.size(), v.data());
     return a;
 }
 
-static std::unordered_set<int64_t> toSet(JNIEnv* env, jlongArray a) {
+static std::vector<int64_t> toVector(JNIEnv* env, jlongArray a) {
     std::vector<jlong> v(env->GetArrayLength(a));
     env->GetLongArrayRegion(a, 0, (jsize)v.size(), v.data());
     return {v.begin(), v.end()};
 }
 
+static std::unordered_set<int64_t> toSet(JNIEnv* env, jlongArray a) {
+    const std::vector<int64_t> v = toVector(env, a);
+    return {v.begin(), v.end()};
+}
+
 extern "C" JNIEXPORT void JNICALL ENGINE(retain)(JNIEnv* env, jobject, jlong h, jlongArray ids) {
-    store(h)->retain(toSet(env, ids));
+    const auto keep = toSet(env, ids);
+    for (PhotoStore* s : {&library(h)->pictures, &library(h)->areas, &library(h)->objects}) s->retain(keep);
+}
+
+// Finds the areas of photos that have none yet. False if the listener stopped it, what was found is kept.
+extern "C" JNIEXPORT jboolean JNICALL ENGINE(findAreas)(JNIEnv* env, jobject, jlong h, jlongArray ids, jobject listener) {
+    const Progress go = progress(env, listener);
+    std::unique_lock<std::timed_mutex> lock(library(h)->finding, std::defer_lock);
+    while (!lock.try_lock_for(std::chrono::milliseconds(50))) if (!go("Finding segments", 0)) return false;
+    return updateAreas(*library(h)->pictures.snapshot(), library(h)->areas, toVector(env, ids), go);
 }
 
 // Returns the result as JSON, null when cancelled, or a string starting with '!' on errors.
 extern "C" JNIEXPORT jstring JNICALL ENGINE(generate)(JNIEnv* env, jobject, jlong h, jintArray px, jint w, jint hgt,
                                                       jfloatArray params, jfloatArray focus, jlongArray allowed,
-                                                      jobject listener) {
+                                                      jlong own, jobject listener) {
     jfloat v[10];
     env->GetFloatArrayRegion(params, 0, 10, v);
     Settings s;
     s.tiles = (int)v[0]; s.recolor = v[1]; s.lines = v[2]; s.maxTilt = v[3]; s.variation = v[4];
-    s.mirror = v[5] > 0; s.maxUses = (int)v[6]; s.style = (int)v[7]; s.lively = v[8]; s.whole = v[9];
+    s.mirror = v[5] > 0; s.maxUses = (int)v[6]; s.style = (int)v[7]; s.lively = v[8]; s.whole = v[9]; s.own = own;
     std::vector<jfloat> f(env->GetArrayLength(focus));
     env->GetFloatArrayRegion(focus, 0, (jsize)f.size(), f.data());
     for (size_t i = 0; i + 2 < f.size(); i += 3) s.focus.push_back({f[i], f[i + 1], f[i + 2]});
@@ -58,15 +94,9 @@ extern "C" JNIEXPORT jstring JNICALL ENGINE(generate)(JNIEnv* env, jobject, jlon
     env->GetIntArrayRegion(px, 0, (jsize)pixels.size(), pixels.data());
     auto ids = toSet(env, allowed);
 
-    jmethodID cb = env->GetMethodID(env->GetObjectClass(listener), "onProgress", "(Ljava/lang/String;F)Z");
-    const auto index = store(h)->snapshot();
-    Result r = generate(*index, reinterpret_cast<uint32_t*>(pixels.data()), w, hgt, s, &ids,
-                        [&](const char* stage, float fr) {
-                            jstring str = env->NewStringUTF(stage);
-                            bool go = env->CallBooleanMethod(listener, cb, str, fr);
-                            env->DeleteLocalRef(str);
-                            return go && !env->ExceptionCheck();
-                        });
+    const auto index = library(h)->pictures.snapshot();
+    const auto pieces = s.style == STYLE_SEGMENTS ? library(h)->areas.snapshot() : s.style == STYLE_OBJECTS ? library(h)->objects.snapshot() : nullptr;
+    const Result r = generate(*index, reinterpret_cast<uint32_t*>(pixels.data()), w, hgt, s, &ids, progress(env, listener), pieces.get());
     if (env->ExceptionCheck() || r.error == "cancelled") return nullptr;
     return env->NewStringUTF(r.error.empty() ? toJson(r, *index).c_str() : ("!" + r.error).c_str());
 }
@@ -77,7 +107,8 @@ static Placed unpack(JNIEnv* env, jfloatArray a) {
     env->GetFloatArrayRegion(a, 0, (jsize)f.size(), f.data());
     Placed p{f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9] > 0,
              {f[10], f[11], {f[12], f[13], f[14]}, {f[15], f[17], f[19]}, {f[16], f[18], f[20]}}, {}, {}};
-    for (size_t i = 21; i + 1 < f.size(); i += 2) p.poly.push_back({f[i], f[i + 1]});
+    const size_t end = 22 + 2 * (size_t)f[21];
+    for (size_t i = 22; i + 1 < f.size(); i += 2) (i < end ? p.poly : p.clip).push_back({f[i], f[i + 1]});
     return p;
 }
 
@@ -113,7 +144,7 @@ extern "C" JNIEXPORT void JNICALL ENGINE(sketch)(JNIEnv* env, jobject, jlong han
                                                  jfloat scale, jfloatArray tile, jboolean overlap, jlong id) {
     if (!holds(env, out, w, h)) return;
     const Placed p = unpack(env, tile);
-    const auto index = store(handle)->snapshot();
+    const auto index = library(handle)->pictures.snapshot();
     const int i = index->find(id);
     const Critical o(env, out);
     if (o.get()) drawTile({o.get(), left, top, w, h, scale}, p, i < 0 ? Image{} : index->image(i), overlap);

@@ -41,8 +41,8 @@ class Projects(private val context: Context) {
     operator fun get(id: String) = list.value.find { it.id == id }
 
     /** Queues a mosaic. If there is a [preview], its photos are used and only the drawing is left to do. */
-    fun create(target: Bitmap, settings: MosaicSettings, focus: List<FocusSpot>, preview: Preview? = null): Project {
-        var p = Project(UUID.randomUUID().toString(), System.currentTimeMillis(), target.width.toFloat() / target.height, settings, focus)
+    fun create(target: Bitmap, settings: MosaicSettings, focus: List<FocusSpot>, preview: Preview? = null, own: Long = 0): Project {
+        var p = Project(UUID.randomUUID().toString(), System.currentTimeMillis(), target.width.toFloat() / target.height, settings, focus, own)
         dir(p.id).mkdirs()
         target(p.id).outputStream().use { target.compress(Bitmap.CompressFormat.PNG, 100, it) }
         if (preview == null) writePreview(p.id, target) else p = matched(p, preview)

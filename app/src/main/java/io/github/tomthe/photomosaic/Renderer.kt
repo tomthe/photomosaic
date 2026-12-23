@@ -46,8 +46,16 @@ class Renderer(private val context: Context) {
 
     private fun canvas(aspect: Float, width: Int) = Area(0, 0, width, (width / aspect + .01f).toInt().coerceAtLeast(1), width.toFloat())
 
+    /** Draws what gaps between pieces of photos show. */
+    private fun ground(a: Area, r: MosaicResult) {
+        val g = r.ground ?: return
+        val all = ResultTile(.5f, .5f / r.aspect, 1f, 1f / r.aspect, 0f, emptyList(), listOf(Placement(0, .5f, .5f, 1f, 0f, 0, 1f, 0f, 0f, 0f, 0f, e = 0f)))
+        Engine.draw(a.pixels, a.left, a.top, a.width, a.height, a.scale, all.pack(), false, g.px.toIntArray(), g.w, g.px.size / g.w)
+    }
+
     fun sketch(result: MosaicResult, width: Int): Bitmap {
         val area = canvas(result.aspect, width)
+        ground(area, result)
         result.tiles.forEach { sketch(area, it, it.chosen, result.overlapping) }
         return area.toBitmap()
     }
@@ -57,6 +65,7 @@ class Renderer(private val context: Context) {
 
     suspend fun draw(result: MosaicResult, pixels: Int = OUTPUT_PIXELS, onProgress: suspend (Float) -> Unit = {}): Bitmap {
         val area = canvas(result.aspect, sqrt(pixels * result.aspect).roundToInt().coerceAtLeast(1))
+        ground(area, result)
         draw(area, result.tiles, result.overlapping, onProgress)
         return area.toBitmap()
     }
@@ -64,11 +73,14 @@ class Renderer(private val context: Context) {
     /** Brings the surroundings of one tile in [mosaic] up to date after its photo has changed. */
     suspend fun redraw(result: MosaicResult, tile: Int, mosaic: Bitmap) {
         val w = mosaic.width.toFloat()
-        val b = bounds(result.tiles[tile], w)
+        val t = result.tiles[tile]
+        // Any other candidate may have been there before.
+        val b = RectF().apply { for (p in if (t.chosen.cut.isEmpty()) listOf(t.chosen) else t.cands) union(bounds(t, w, p)) }
         val r = Rect(floor(b.left).toInt(), floor(b.top).toInt(), ceil(b.right).toInt(), ceil(b.bottom).toInt())
         if (!r.intersect(0, 0, mosaic.width, mosaic.height)) return
         val area = Area(r.left, r.top, r.width(), r.height(), w)
         val near = RectF(r).apply { inset(-REACH * w - 2, -REACH * w - 2) }
+        ground(area, result)
         draw(area, result.tiles.filter { RectF.intersects(bounds(it, w), near) }, result.overlapping) {}
         Canvas(mosaic).drawBitmap(area.toBitmap(), r.left.toFloat(), r.top.toFloat(), null)
     }
@@ -119,15 +131,15 @@ class Renderer(private val context: Context) {
 
     /** The tile with candidate [p] for the list of alternatives; [sharp] reads the original photo. */
     fun preview(tile: ResultTile, p: Placement, size: Int, sharp: Boolean): Bitmap {
-        val r = bounds(tile, 1f)
-        val k = size / max(r.width(), r.height())
+        val r = bounds(tile, 1f, p)
+        val k = size / max(r.width(), r.height()).coerceAtLeast(.001f)
         val area = Area(floor(r.left * k).toInt(), floor(r.top * k).toInt(), ceil(r.width() * k).toInt() + 1, ceil(r.height() * k).toInt() + 1, k)
         if (sharp) draw(area, tile, p, photo(p, tile.w * k), false) else sketch(area, tile, p, false)
         return area.toBitmap(single = true)
     }
 
     companion object {
-        /** How far collage shadows reach, as a fraction of the mosaic width; see drawShadow in renderer.cpp. */
+        /** How far shadows reach, as a fraction of the mosaic width; see drawShadow in renderer.cpp. */
         private const val REACH = .008f
         private const val OVERSAMPLING = 1.2f
         private const val MAX_SIDE = 4096f
@@ -135,17 +147,22 @@ class Renderer(private val context: Context) {
         private const val MAX_WAITING = 64_000_000L
         private val DECODERS = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
 
-        fun path(tile: ResultTile, w: Float) = Path().apply {
-            val o = tile.outline()
+        private fun path(o: List<Float>, w: Float) = Path().apply {
             for (i in o.indices step 2) if (i == 0) moveTo(o[0] * w, o[1] * w) else lineTo(o[i] * w, o[i + 1] * w)
             close()
         }
 
-        fun bounds(tile: ResultTile, w: Float): RectF {
-            val o = tile.outline()
-            val xs = o.filterIndexed { i, _ -> i % 2 == 0 }
-            val ys = o.filterIndexed { i, _ -> i % 2 == 1 }
-            return RectF(xs.min() * w, ys.min() * w, xs.max() * w, ys.max() * w)
+        fun path(tile: ResultTile, w: Float) = path(tile.outline(), w).apply {
+            if (tile.chosen.cut.isNotEmpty() && tile.poly.isNotEmpty()) op(path(tile.poly, w), Path.Op.INTERSECT)
+        }
+
+        private fun bounds(o: List<Float>, w: Float) = RectF(o[0] * w, o[1] * w, o[0] * w, o[1] * w).apply {
+            for (i in o.indices step 2) union(o[i] * w, o[i + 1] * w)
+        }
+
+        /** Where candidate [p] can be seen, or empty. */
+        fun bounds(tile: ResultTile, w: Float, p: Placement = tile.chosen) = bounds(tile.outline(p), w).apply {
+            if (p.cut.isNotEmpty() && tile.poly.isNotEmpty() && !intersect(bounds(tile.poly, w))) setEmpty()
         }
     }
 }
