@@ -63,7 +63,7 @@ object Objects {
         search.value = Search(photos.size, photos.size - left(context, photos).size, found, search.value.running, search.value.left)
     }
 
-    /** Searches [photos] in this order, several at a time. */
+    /** Searches [photos] in this order, several at a time. The first report comes at once if there is something to do. */
     suspend fun find(context: Context, photos: List<Photo>, onProgress: suspend (Search) -> Unit) {
         count(context, photos)
         val before = search.value
@@ -78,6 +78,7 @@ object Objects {
         var time = 0.0  // for one photo, on average of the last ones
         search.value = before.copy(running = true, left = 0)
         try {
+            onProgress(search.value)
             coroutineScope {
                 repeat(threads) {
                     launch(Dispatchers.Default) {

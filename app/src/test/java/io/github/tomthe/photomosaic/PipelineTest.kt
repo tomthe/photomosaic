@@ -108,7 +108,11 @@ class PipelineTest {
     @Test
     fun swappingAnObject() = swap(Style.OBJECTS, 60)
 
-    private fun findObjects(photos: List<Photo>) = runBlocking { Objects.find(app, photos) {} }
+    private fun findObjects(photos: List<Photo>) = runBlocking {
+        val reports = ArrayList<Int>()
+        Objects.find(app, photos) { reports += it.done }
+        assertEquals("The first one lets the notification appear", (0..photos.size).toList(), reports)
+    }
 
     private fun swap(style: Style, count: Int = 200) = runBlocking {
         FakeGallery.install(count)
