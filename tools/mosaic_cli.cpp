@@ -1,18 +1,26 @@
 // Desktop harness for the engine.
 //   mosaic_cli index STORE RAW          RAW: repeated {int64 id, int32 w, int32 h, w*h ARGB}
 //   mosaic_cli areas STORE PIECES       finds the areas of all photos for style=4, which looks for them in STORE.areas
-//   mosaic_cli pieces STORE PIECES RAW  RAW: repeated {int64 id, int32 n, n times {float quality, int32 points, points times
-//                                       {float x, y as fractions of the photo}}}, for style=5 in STORE.objects
+//   mosaic_cli objects STORE PIECES RAW MODEL  finds the things in the photos of RAW for style=5, which looks for them in
+//                                       STORE.objects. MODEL: app/src/main/assets/objects.bin
 //   mosaic_cli run STORE TARGET OUT.json [key=value ...]    TARGET: {int32 w, int32 h, w*h ARGB}
 //     sketch=WIDTH also writes OUT.json.raw, drawn from the index: {int32 w, int32 h, w*h ARGB}
 //     bare=1 shows the gaps between the tiles in pink
+//     model=MODEL finds the main thing in the target first, for style=5
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
-#include "../app/src/main/cpp/pieces.h"
+#include <iterator>
+#include <thread>
+#include "../app/src/main/cpp/objects.h"
 #include "../app/src/main/cpp/renderer.h"
 using namespace mosaic;
+
+static std::vector<char> file(const char* path) {
+    std::ifstream f(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(f), {}};
+}
 
 int main(int argc, char** argv) {
     if (argc < 4) return 1;
@@ -31,20 +39,34 @@ int main(int argc, char** argv) {
         printf("%d pieces from %zu photos in %.1fs\n", pieces, s->photos().size(), sec());
         return 0;
     }
-    std::ifstream in(argv[argc > 4 && !strcmp(argv[1], "pieces") ? 4 : 3], std::ios::binary);
-    if (!strcmp(argv[1], "pieces")) {
+    std::ifstream in(argv[!strcmp(argv[1], "objects") ? 4 : 3], std::ios::binary);
+    if (!strcmp(argv[1], "objects")) {
         remove(argv[3]);
         PhotoStore out(argv[3], PhotoStore::PIECES);
         const auto s = store.snapshot();
-        int64_t id; int32_t n, k; int pieces = 0;
-        while (in.read((char*)&id, 8) && in.read((char*)&n, 4)) {
-            std::vector<Piece> all(n);
-            for (Piece& p : all) { in.read((char*)&p.quality, 4); in.read((char*)&k, 4); p.outline.resize(k); in.read((char*)p.outline.data(), k * 8); }
-            const PackedPieces p = packPieces(s->image(s->find(id)), all);
-            pieces += p.count;
-            out.add(id, 0, p);
-        }
-        printf("%d pieces\n", pieces);
+        const std::vector<char> model = file(argv[5]);
+        const ObjectFinder finder((const uint8_t*)model.data(), model.size());
+        if (!finder.ok()) { printf("bad model\n"); return 1; }
+        std::mutex mu;
+        std::atomic<int> photos{0}, pieces{0};
+        std::vector<std::thread> threads;
+        for (unsigned k = 0; k < std::thread::hardware_concurrency(); k++) threads.emplace_back([&] {
+            int64_t id; int32_t d[2];
+            std::vector<uint32_t> px;
+            while (true) {
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    if (!in.read((char*)&id, 8) || !in.read((char*)d, 8)) return;
+                    px.resize((size_t)d[0] * d[1]);
+                    in.read((char*)px.data(), px.size() * 4);
+                }
+                const PackedPieces p = packPieces(s->image(s->find(id)), finder.find(px.data(), d[0], d[1]));
+                out.add(id, 0, p);
+                photos++; pieces += p.count;
+            }
+        });
+        for (auto& t : threads) t.join();
+        printf("%d objects from %d photos in %.1fs\n", pieces.load(), photos.load(), sec());
         return 0;
     }
     if (!strcmp(argv[1], "index")) {
@@ -64,12 +86,12 @@ int main(int argc, char** argv) {
     in.read((char*)px.data(), px.size() * 4);
     Settings s;
     int limit = 0, sketch = 0, bare = 0;
-    std::vector<uint8_t> subject; int32_t sd[2] = {0, 0};
+    Subject subject{{}, 0, 0};
     for (int i = 5; i < argc; i++) {
         char k[32]; float v;
-        if (!strncmp(argv[i], "subject=", 8)) {  // file: {int32 w, int32 h, w*h bytes, 1 = main thing}
-            std::ifstream f(argv[i] + 8, std::ios::binary);
-            f.read((char*)sd, 8); subject.resize((size_t)sd[0] * sd[1]); f.read((char*)subject.data(), (std::streamsize)subject.size());
+        if (!strncmp(argv[i], "model=", 6)) {
+            const std::vector<char> model = file(argv[i] + 6);
+            subject = ObjectFinder((const uint8_t*)model.data(), model.size()).subject(px.data(), d[0], d[1]);
             continue;
         }
         if (sscanf(argv[i], "%31[^=]=%f", k, &v) != 2) continue;
@@ -87,12 +109,11 @@ int main(int argc, char** argv) {
     PhotoStore cuts(std::string(argv[2]) + (s.style == STYLE_OBJECTS ? ".objects" : ".areas"), PhotoStore::PIECES);
     const auto pieces = s.style >= STYLE_SEGMENTS ? cuts.snapshot() : nullptr;
     t0 = std::chrono::steady_clock::now();
-    const Subject main{std::move(subject), sd[0], sd[1]};
     std::string last; double began = 0;
     Result r = generate(*index, px.data(), d[0], d[1], s, &allowed, [&](const char* st, float) {
         if (last != st) { if (!last.empty()) printf("  %-26s %.2fs\n", last.c_str(), sec() - began); last = st; began = sec(); }
         return true;
-    }, pieces.get(), sd[0] ? &main : nullptr);
+    }, pieces.get(), subject.w ? &subject : nullptr);
     printf("  %-26s %.2fs\n", last.c_str(), sec() - began);
     double cost = 0, area = 0;
     std::unordered_map<int, int> uses; int most = 0;
