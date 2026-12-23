@@ -200,6 +200,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     searching = JobProgress(stage, f)
                     isActive && System.currentTimeMillis() < until
                 }
+                searching = null
                 if (w.settings.style == Style.OBJECTS) complete = complete && Objects.left(app, Library.select(w.photos, w.settings)).isEmpty()
                 complete = complete && !searchLeft
                 val began = System.nanoTime()

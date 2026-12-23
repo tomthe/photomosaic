@@ -2,6 +2,9 @@ package io.github.tomthe.photomosaic
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.RectF
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -19,6 +22,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
 import kotlin.math.abs
+import kotlin.math.hypot
 
 /** Runs the real worker, engine and renderer on a fake photo library. */
 @RunWith(AndroidJUnit4::class)
@@ -149,6 +153,25 @@ class PipelineTest {
             assertTrue("$style", used(0))
             assertTrue("$style", !used(own))
         }
+    }
+
+    @Test
+    fun aMarkedPlaceGetsAPieceEvenIfThereAreFew() = runBlocking {
+        FakeGallery.install(200)
+        val photos = Library.query(app)
+        Library.sync(app, photos) {}
+        Engine.findSegments(app, photos) { _, _ -> true }
+        val target = Bitmap.createBitmap(800, 600, Bitmap.Config.ARGB_8888)
+        val c = Canvas(target)
+        fun paint(r: Int, g: Int, b: Int) = Paint().apply { color = Color.rgb(r, g, b) }
+        c.drawColor(Color.rgb(60, 90, 160))
+        c.drawRect(0f, 380f, 800f, 600f, paint(30, 30, 30))
+        c.drawRect(0f, 0f, 260f, 420f, paint(220, 120, 50))
+        c.drawCircle(560f, 180f, 45f, paint(110, 150, 190))
+        fun pieces(focus: List<FocusSpot>) = Engine.match(app, target, MosaicSettings(style = Style.SEGMENTS, tiles = 5), focus, photos) { _, _ -> true }!!
+            .tiles.count { hypot(it.cx - 560 / 800f, it.cy - 180 / 800f) < .03f && it.w < .4f }
+        assertEquals(0, pieces(emptyList()))
+        assertTrue(pieces(listOf(FocusSpot(560 / 800f, 180 / 800f, .07f))) > 0)
     }
 
     @Test

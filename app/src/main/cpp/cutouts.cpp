@@ -132,6 +132,9 @@ void unpack(uint32_t px, float* c) {
     c[0] = (float)(px & 255); c[1] = CHROMA * ((float)(px >> 8 & 255) - 128); c[2] = CHROMA * ((float)(px >> 16 & 255) - 128);
 }
 
+// Field weighs colours differently.
+void colours(const SegmentTree::Node& a, float* c) { c[0] = a.c[0] + 128; c[1] = a.c[1] * CHROMA / 1.4f; c[2] = a.c[2] * CHROMA / 1.4f; }
+
 class Maker {
 public:
     Maker(const Context& c, const Snapshot& pieces, const std::vector<int>& group, const Subject* subject);
@@ -143,6 +146,7 @@ private:
     void readZones();
     bool search();
     std::vector<int> choose(int wanted) const;
+    std::vector<double> prices() const;
     int fillGaps(size_t smallest, int most);
     void underlay();
     int deepest(const std::vector<int>& pixels, int& middle);
@@ -322,7 +326,7 @@ Region Maker::region(int node) const {
     Region r;
     r.x = a.x; r.y = a.y; r.area = r.size = a.area; r.from = a.from; r.to = a.to; r.part = a.part ? SUBJECT : 0;
     r.show = (nodeZone_[node] < 0 ? nodeShown_[node] : shown_[nodeZone_[node]]).data();
-    r.mean[0] = a.c[0] + 128; r.mean[1] = a.c[1] * CHROMA / 1.4f; r.mean[2] = a.c[2] * CHROMA / 1.4f;  // see Field
+    colours(a, r.mean);
     direction(a.xx, a.yy, a.xy, r.axis, r.stretch);
     return r;
 }
@@ -682,15 +686,61 @@ bool Maker::search() {
                        [&](float f) { return c_.progress("Searching the library", f); });
 }
 
+// What the best piece of every segment costs. Differences count more in important places, also if these are only a
+// small part of a segment.
+std::vector<double> Maker::prices() const {
+    const auto& nodes = tree_.nodes;
+    std::vector<int> leaf(zone_.size());
+    std::vector<float> matter(zone_.size());
+    for (size_t i = 0; i < nodes.size(); i++) {
+        const auto& a = nodes[i];
+        if (a.left < 0) { leaf[a.from] = (int)i; matter[a.from] = importance(c_, a.x * field_.k, a.y * field_.k); }
+    }
+    std::vector<double> price(nodes.size(), 1e18);
+    parallelFor((int)nodes.size(), 16, [&](int b, int e, int) {
+        for (int i = b; i < e; i++) {
+            if (found_[i].empty()) continue;
+            const auto& a = nodes[i];
+            const auto [low, high] = std::minmax_element(matter.begin() + a.from, matter.begin() + a.to);
+            double all = 0, sum = 0;
+            if (*low < *high) {
+                // How much the piece differs on each superpixel.
+                const Match& m = found_[i][0];
+                const Region r = region(i);
+                const Entry& o = entries_[m.entry];
+                const PieceInfo p = info(o);
+                const Look<16> l = look<16>(o, p);
+                const Recolor q = recolor(look<32>(o, p), m, r, false);
+                const float c = std::cos(m.place.turn), s = std::sin(m.place.turn);
+                for (int k = a.from; k < a.to; k++) {
+                    const auto& t = nodes[leaf[k]];
+                    const float dx = t.x - m.place.x, dy = t.y - m.place.y, u = 2 * (t.x - r.x) / r.side(), v = 2 * (t.y - r.y) / r.side();
+                    const int x = (int)std::floor(((m.place.mirror ? -1.f : 1.f) * (c * dx + s * dy) / m.place.side + .5f) * 16);
+                    const int y = (int)std::floor(((c * dy - s * dx) / m.place.side + .5f) * 16), g = y * 16 + x;
+                    float d = rules_.hole;
+                    if (x >= 0 && y >= 0 && x < 16 && y < 16 && l.m[g] >= .5f) {
+                        const float mine[3] = {q.gain * (l.y[g] - q.meanY) + q.meanY, l.cb[g], l.cr[g]};
+                        float there[3];
+                        colours(t, there);
+                        d = 0;
+                        for (int j = 0; j < 3; j++) { const float w = mine[j] + (j ? CHROMA : 1) * (q.shift[j] + u * q.slopeX[j] + v * q.slopeY[j]) - there[j]; d += w * w; }
+                    }
+                    all += t.area * d; sum += t.area * d * matter[k];
+                }
+            }
+            const double centre = importance(c_, a.x * field_.k, a.y * field_.k);
+            price[i] = found_[i][0].cost * std::max(centre, all > 0 ? sum / all : 1) * (a.part ? 2 : 1);
+        }
+    });
+    return price;
+}
+
 // The best way to cut the picture up: a segment gets one piece, or its two halves are treated apart. A price for each
 // piece leads to the wanted number.
 std::vector<int> Maker::choose(int wanted) const {
     const auto& nodes = tree_.nodes;
-    std::vector<double> least(nodes.size()), own(nodes.size());
-    for (size_t i = 0; i < nodes.size(); i++) {
-        const auto& a = nodes[i];
-        own[i] = found_[i].empty() ? 1e18 : found_[i][0].cost * importance(c_, a.x * field_.k, a.y * field_.k) * (a.part ? 2 : 1);
-    }
+    const std::vector<double> own = prices();
+    std::vector<double> least(nodes.size());
     std::vector<int> cut, open;
     std::vector<char> split(nodes.size());
     auto best = [&](double price) {
@@ -836,7 +886,7 @@ void Maker::correct(int most, float smallest, float largest) {
         for (size_t i = 0; i < tree_.nodes.size(); i++) {
             const auto& a = tree_.nodes[i];
             if (done[i] || found_[i].empty() || a.area < smallest || a.area > largest) continue;
-            const double e = (sum[a.to] - sum[a.from]) / a.area - WRONG, v = e * std::sqrt(a.area);
+            const double e = (sum[a.to] - sum[a.from]) / a.area - WRONG, v = e * std::sqrt(a.area) * importance(c_, a.x * field_.k, a.y * field_.k);
             if (e > 0 && v > much) { much = v; worst = (int)i; }
         }
         if (worst < 0) break;
