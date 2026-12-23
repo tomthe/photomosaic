@@ -18,8 +18,9 @@ what gets drawn: "Add to queue" only has to read the original photos and paint a
 opened while that is still going on. Tap a tile to exchange its photo. "Details" in the menu of a mosaic tells how
 long its steps took.
 
-Circles mark what matters most. These areas get smaller tiles and the first pick of the photos. Faces are marked
-automatically, other places by a tap.
+Circles mark what matters most. These areas get smaller tiles and the first pick of the photos, in *Segments* and
+*Objects* also up to three small pieces of their own if there are few. Faces are marked automatically, other places by a
+tap.
 
 The layouts *Adaptive*, *Grid*, *Polygons* and *Collage* use photos as a whole. *Segments* uses large areas of photos that
 have the shape and colours of an area in the picture; 20 to 60 of them make bold, simplified pictures. *Objects* uses
@@ -60,8 +61,8 @@ been found can be used at any time.
    finds in a 640 pixel version of the photo (`network.cpp`, `objects.cpp`), if it is complete, large and clear enough.
 2. **Search**: the picture is divided in the same way, from coarse to fine. For each of its areas all pieces are compared
    in 24 directions, three sizes and mirrored, first by their shape and average colour, then by what they show.
-3. **Choice**: an area is divided if its parts together are matched better, down to the wanted number of pieces. They are
-   placed from large to small. *Segments* are cut off at the strong contrast lines of the picture, *Objects* stay whole.
+3. **Choice**: an area is divided if its parts together are matched better, down to the wanted number of pieces.
+   Differences in marked places count nine times. The pieces are placed from large to small. *Segments* are cut off at the strong contrast lines of the picture, *Objects* stay whole.
    What is left goes into gaps, below the other pieces, and on top of places where the mosaic is still far off.
 
 The network is U²-Netp by Qin et al. (Apache 2.0, <https://github.com/xuebinqin/U-2-Net>), 2.3 MB in half precision.
