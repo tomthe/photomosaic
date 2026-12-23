@@ -170,6 +170,33 @@ class ScreensTest {
         rule.runOnUiThread { vm.useLatest(0) }
         assertEquals(300, vm.photos.size)
 
+        // Objects have to be cut out first. What was found so far can be used at any time.
+        rule.runOnUiThread { vm.useLatest(100); vm.remix(vm.projects[id]!!) }
+        until(20_000) { vm.screen == Screen.Setup && !vm.previewing }
+        rule.runOnUiThread { vm.settings = vm.settings.copy(tiles = 150) }
+        rule.onNodeWithText("Objects").performScrollTo().performClick()
+        assertEquals(130, vm.settings.tiles)
+        until(20_000) { vm.previewNote == "No objects have been found in these photos yet" }
+        rule.onNodeWithText("Objects have to be cut out", substring = true).performScrollTo()
+        shot("15_objects_start")
+        rule.onNodeWithText("Start").performClick()
+        until(60_000) { vm.previewNote == "Made from the objects found so far" && !vm.previewing && Objects.search.value.done >= 30 }
+        shot("16_objects_running")
+        rule.onNodeWithText("Pause").performScrollTo().performClick()
+        until(20_000) { !Objects.search.value.running && !vm.previewing }
+        rule.onNodeWithText("Paused", substring = true).assertExists()
+        val searched = Objects.search.value.done
+        assertTrue("$searched", searched in 30..99)
+        lateinit var cut: MosaicResult
+        rule.runOnUiThread { cut = vm.preview!!.result; vm.enqueue() }  // in one go, as the preview may still change
+        until(60_000) { vm.projects.all.value.let { it.size == 3 && it.first().status == Status.DONE } }
+        assertEquals("The mosaic is what the preview showed", cut, vm.projects.result(vm.projects.all.value.first().id))
+        shot("17_objects_home")
+        rule.onNodeWithText("Continue").performClick()
+        until(60_000) { Objects.search.value.complete }
+        rule.onAllNodesWithText("Pause").assertCountEquals(0)
+        rule.runOnUiThread { vm.useLatest(0) }
+
         // While photos are being indexed, the preview makes do with those that are ready.
         runBlocking { Library.sync(app, vm.photos.take(100)) {} }
         assertEquals(200, Library.outdated(app, vm.photos).size)

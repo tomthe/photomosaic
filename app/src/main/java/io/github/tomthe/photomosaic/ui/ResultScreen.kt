@@ -43,6 +43,7 @@ import io.github.tomthe.photomosaic.MainViewModel
 import io.github.tomthe.photomosaic.MosaicResult
 import io.github.tomthe.photomosaic.Renderer
 import io.github.tomthe.photomosaic.Status
+import io.github.tomthe.photomosaic.number
 import io.github.tomthe.photomosaic.tiles
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable

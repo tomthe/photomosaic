@@ -36,9 +36,12 @@ import androidx.compose.ui.unit.dp
 import io.github.tomthe.photomosaic.JobProgress
 import io.github.tomthe.photomosaic.Library
 import io.github.tomthe.photomosaic.MainViewModel
+import io.github.tomthe.photomosaic.Objects
 import io.github.tomthe.photomosaic.Project
 import io.github.tomthe.photomosaic.Screen
 import io.github.tomthe.photomosaic.Status
+import io.github.tomthe.photomosaic.duration
+import io.github.tomthe.photomosaic.number
 import io.github.tomthe.photomosaic.tiles
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -48,6 +51,7 @@ import kotlinx.coroutines.withContext
 fun HomeScreen(vm: MainViewModel, askPermission: () -> Unit) {
     val projects by vm.projects.all.collectAsState()
     val progress by vm.projects.progress.collectAsState()
+    val search by Objects.search.collectAsState()
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { if (it != null) vm.pick(it) }
     Scaffold(
         topBar = { TopAppBar({ Text("Photomosaic") }) },
@@ -69,6 +73,7 @@ fun HomeScreen(vm: MainViewModel, askPermission: () -> Unit) {
             horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item(span = { GridItemSpan(maxLineSpan) }) { if (vm.hasAccess) IndexCard(vm) else PermissionCard(askPermission) }
+            if (vm.hasAccess && search.done > 0 && !search.complete) item(span = { GridItemSpan(maxLineSpan) }) { ObjectsCard(vm) }
             if (projects.isEmpty() && vm.hasAccess) item(span = { GridItemSpan(maxLineSpan) }) {
                 Text(
                     "Choose or draw a picture and it will be rebuilt from your own photos.",
@@ -112,6 +117,35 @@ private fun IndexCard(vm: MainViewModel) {
         }
     }
     if (choosing) LatestDialog(vm) { choosing = false }
+}
+
+/** How far the search for objects is. It can be started and paused here. */
+@Composable
+fun ObjectsCard(vm: MainViewModel) {
+    val s by Objects.search.collectAsState()
+    val wanted by Objects.wanted.collectAsState()
+    Card {
+        Column(Modifier.fillMaxWidth().padding(16.dp), Arrangement.spacedBy(8.dp)) {
+            Text(
+                if (s.done == 0 && !wanted) "Objects have to be cut out of your photos first"
+                else "${number(s.found)} objects from ${number(s.done)} of ${number(s.total)} photos",
+                style = MaterialTheme.typography.titleSmall,
+            )
+            if (s.done > 0 || wanted) LinearProgressIndicator({ s.done.toFloat() / s.total.coerceAtLeast(1) }, Modifier.fillMaxWidth())
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    when {
+                        s.left > 0 -> "Cutting out more, ${duration(s.left)} left. This goes on when you leave the app."
+                        wanted -> "Cutting out objects. This goes on when you leave the app."
+                        s.done > 0 -> "Paused. What was found can be used."
+                        else -> "This is needed once and may take hours for a large library. It begins with the latest photos, and you can use what was found at any time."
+                    },
+                    Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
+                )
+                TextButton({ vm.findObjects(!wanted) }) { Text(if (wanted) "Pause" else if (s.done > 0) "Continue" else "Start") }
+            }
+        }
+    }
 }
 
 @Composable

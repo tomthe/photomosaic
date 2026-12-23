@@ -2,6 +2,8 @@ package io.github.tomthe.photomosaic
 
 import android.content.Context
 import android.graphics.Bitmap
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import java.io.File
 
 /** Thin wrapper around the native matching engine and its thumbnail index. Everything may run in parallel. */
@@ -14,12 +16,25 @@ object Engine {
     init { System.loadLibrary("mosaic") }
 
     private var handle = 0L
+    private var prepared = 0L
+
+    /** How many mosaics are being put together at the moment. Other work had better wait. */
+    val matching = MutableStateFlow(0)
 
     @Synchronized
     fun handle(context: Context): Long {
         if (handle == 0L) handle = open(File(context.filesDir, "index.bin").path)
         check(handle != 0L) { "The photo index can't be opened" }
         return handle
+    }
+
+    /** The same after loading what is needed to find objects. */
+    @Synchronized
+    private fun prepared(context: Context): Long {
+        val h = handle(context)
+        if (prepared != h) check(prepare(h, context.assets.open("objects.bin").use { it.readBytes() })) { "The network can't be loaded" }
+        prepared = h
+        return h
     }
 
     /**
@@ -29,6 +44,14 @@ object Engine {
     fun findSegments(context: Context, photos: List<Photo>, go: ProgressListener) =
         findAreas(handle(context), LongArray(photos.size) { photos[it].id }, go)
 
+    /**
+     * Cuts things out of a photo for [Style.OBJECTS] and returns how many there are, or -1 if the photo isn't in the
+     * index yet. Takes about a second, but several photos can be worked on at the same time. [b] is null if the photo
+     * can't be read.
+     */
+    fun findObjects(context: Context, p: Photo, b: Bitmap?) =
+        findObjects(prepared(context), p.id, p.modified, b?.let(Library::pixels), b?.width ?: 0, b?.height ?: 0)
+
     /** Chooses the photos for a mosaic; null if [go] returned false. [own] is the photo that the target shows, or 0. */
     fun match(
         context: Context, target: Bitmap, settings: MosaicSettings, focus: List<FocusSpot>, photos: List<Photo>, own: Long = 0,
@@ -36,18 +59,34 @@ object Engine {
     ): MosaicResult? {
         val allowed = Library.select(photos, settings)
         check(allowed.isNotEmpty()) { "No photos match the chosen albums and age" }
-        val text = generate(
-            handle(context), Library.pixels(target), target.width, target.height, settings.engineParams(),
-            focus.flatMap { listOf(it.x, it.y, it.r) }.toFloatArray(), LongArray(allowed.size) { allowed[it].id }, own, go,
-        ) ?: return null
+        val handle = if (settings.style == Style.OBJECTS) prepared(context) else handle(context)
+        matching.update { it + 1 }
+        val text = try {
+            generate(
+                handle, Library.pixels(target), target.width, target.height, settings.engineParams(),
+                focus.flatMap { listOf(it.x, it.y, it.r) }.toFloatArray(), LongArray(allowed.size) { allowed[it].id }, own, go,
+            ) ?: return null
+        } finally {
+            matching.update { it - 1 }
+        }
         check(!text.startsWith("!")) { text.drop(1) }
         return json.decodeFromString<MosaicResult>(text)
     }
 
     private external fun open(path: String): Long
+    private external fun prepare(handle: Long, model: ByteArray): Boolean
     external fun add(handle: Long, id: Long, mtime: Long, pixels: IntArray?, width: Int, height: Int): Boolean
-    external fun entries(handle: Long): LongArray
+
+    /**
+     * Id, modification time and number of pieces of each photo in the index, or of each photo that was searched for
+     * [objects].
+     */
+    external fun entries(handle: Long, objects: Boolean): LongArray
     external fun retain(handle: Long, ids: LongArray)
+    private external fun findObjects(handle: Long, id: Long, mtime: Long, pixels: IntArray?, width: Int, height: Int): Int
+
+    /** Frees memory that is only needed while looking for objects. */
+    external fun rest(handle: Long)
     private external fun findAreas(handle: Long, ids: LongArray, listener: ProgressListener): Boolean
     private external fun generate(
         handle: Long, pixels: IntArray, width: Int, height: Int, params: FloatArray, focus: FloatArray,

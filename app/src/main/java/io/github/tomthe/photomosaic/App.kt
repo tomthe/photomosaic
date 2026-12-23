@@ -8,5 +8,6 @@ class App : Application() {
     override fun onCreate() {
         super.onCreate()
         Library.loadLimit(this)
+        Objects.load(this)
     }
 }

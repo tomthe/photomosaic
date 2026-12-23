@@ -157,7 +157,7 @@ private:
 bool updateAreas(const Snapshot& pictures, PhotoStore& areas, const std::vector<int64_t>& ids, const Progress& progress);
 
 // Marks the main thing in a picture with 1.
-struct Subject { std::vector<uint8_t> d; int w, h; };
+struct Subject { std::vector<uint8_t> d; int w = 0, h = 0; };
 
 // allowed == nullptr uses every photo. pieces has to be there for the styles that are made of them, subject is optional.
 Result generate(const Snapshot& store, const uint32_t* target, int w, int h, const Settings& s,

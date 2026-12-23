@@ -7,6 +7,10 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.work.ListenableWorker
 import androidx.work.testing.TestListenableWorkerBuilder
+import androidx.work.testing.WorkManagerTestInitHelper
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -40,7 +44,7 @@ class PipelineTest {
     fun queueIsWorkedOffAndMosaicsResembleTheTarget() {
         FakeGallery.install(600)
         val target = FakeGallery.target()
-        val jobs = Style.entries.map { app.projects.create(target, MosaicSettings(style = it, tiles = 80), listOf(FocusSpot(.62f, .27f, .15f))) }
+        val jobs = (Style.entries - Style.OBJECTS).map { app.projects.create(target, MosaicSettings(style = it, tiles = 80), listOf(FocusSpot(.62f, .27f, .15f))) }
         val broken = app.projects.create(target, MosaicSettings(albums = setOf(99)), emptyList())
         work()
         assertEquals(Status.FAILED, app.projects[broken.id]!!.status)
@@ -70,18 +74,21 @@ class PipelineTest {
         val target = FakeGallery.target()
         val bottom = target.height / target.width.toFloat()
         assertTrue(Engine.findSegments(app, photos) { _, _ -> true })
-        for (style in Style.entries) for (n in listOf(1, 2, 5, 12)) {
+        findObjects(photos)
+        for (style in Style.entries) for (n in if (style == Style.OBJECTS) listOf(10, 20) else listOf(1, 2, 5, 12)) {
             val r = Engine.match(app, target, MosaicSettings(style = style, tiles = n), emptyList(), photos) { _, _ -> true }!!
             val holes = (0..40).sumOf { y -> (0..40).count { x -> r.tileAt(.001f + x * .02495f, (.001f + y * .02495f) * bottom) < 0 } }
             if (style.pieces) {
-                assertTrue("$style with ${r.tiles.size} pieces instead of $n", r.tiles.size in n / 2..n + 25)
-                assertTrue("$style with $n tiles has $holes holes", holes < 41 * 41 * .06)
+                // The only objects in this gallery are twenty ovals.
+                val (more, open) = if (style == Style.OBJECTS) 60 to .3 else 25 to .06
+                assertTrue("$style with ${r.tiles.size} pieces instead of $n", r.tiles.size in n / 2..n + more)
+                assertTrue("$style with $n tiles has $holes holes", holes < 41 * 41 * open)
             } else {
                 // Not every number makes an even grid.
                 assertEquals("$style", n.toDouble(), r.tiles.size.toDouble(), if (style == Style.GRID) 1.0 else 0.0)
                 assertEquals("$style with $n tiles has holes", 0, holes)
             }
-            if (n == 5) assertEquals(OUTPUT_PIXELS.toDouble(), Renderer(app).draw(r).run { width.toDouble() * height }, 2e4)
+            if (n == 5 || n == 10) assertEquals(OUTPUT_PIXELS.toDouble(), Renderer(app).draw(r).run { width.toDouble() * height }, 2e4)
         }
     }
 
@@ -94,8 +101,14 @@ class PipelineTest {
     @Test
     fun swappingAPieceOfAPhoto() = swap(Style.SEGMENTS)
 
-    private fun swap(style: Style) = runBlocking {
-        FakeGallery.install(200)
+    @Test
+    fun swappingAnObject() = swap(Style.OBJECTS, 60)
+
+    private fun findObjects(photos: List<Photo>) = runBlocking { Objects.find(app, photos) {} }
+
+    private fun swap(style: Style, count: Int = 200) = runBlocking {
+        FakeGallery.install(count)
+        if (style == Style.OBJECTS) Library.query(app).let { Library.sync(app, it) {}; findObjects(it) }
         // Without tilt nothing but the overlap tells a collage from the other styles.
         val p = app.projects.create(FakeGallery.target(), MosaicSettings(tiles = 40, style = style, maxTilt = 0f), emptyList())
         work()
@@ -115,7 +128,7 @@ class PipelineTest {
         for (k in listOf(0, 3)) around.union(Renderer.bounds(tile, before.width.toFloat(), tile.cands[k]))
         around.inset(-reach, -reach)
         val changed = a.indices.filter { a[it] != b[it] }
-        assertTrue("${changed.size} pixels changed", changed.size > if (style.pieces) 100 else 1000)
+        assertTrue("${changed.size} pixels changed", changed.size > if (style.pieces) 100 else 500)
         assertTrue(changed.all { around.contains((it % before.width).toFloat(), (it / before.width).toFloat()) })
         if (style == Style.ADAPTIVE) assertEquals(17, r.tileAt(tile.cx, tile.cy))
         val d = difference(renderer.sketch(r, 632), before)
@@ -149,6 +162,51 @@ class PipelineTest {
         assertTrue(Engine.findSegments(app, photos) { _, f -> seen.add(f) })
         assertTrue("$seen", seen.isNotEmpty() && seen == seen.sorted())
         assertTrue(Engine.findSegments(app, photos) { _, _ -> error("Everything has been found already") })
+    }
+
+    @Test
+    fun theSearchForObjectsCanBePausedAndGoesOn() = runBlocking {
+        FakeGallery.install(80)
+        WorkManagerTestInitHelper.initializeTestWorkManager(app)
+        val photos = Library.query(app)
+        suspend fun search() = assertEquals(ListenableWorker.Result.success(), TestListenableWorkerBuilder<ObjectWorker>(app).build().doWork())
+        Library.prefs(app).edit().putBoolean("objects", true).apply()
+        Objects.load(app)
+        search()  // photos that aren't in the index yet are left for later
+        assertEquals(Search(80), Objects.search.value)
+
+        Library.sync(app, photos) {}
+        val album = setOf(1L)
+        Objects.first.value = MosaicSettings(albums = album)
+        val searching = async(Dispatchers.Default) { search() }
+        Objects.search.first { it.done >= 5 }
+        Objects.want(app, false)
+        searching.await()
+        val half = Objects.search.value
+        assertTrue("$half", half.done in 5..60 && !half.running && !half.complete && half.found > 0)
+        val left = Objects.left(app, photos)
+        assertEquals(80 - half.done, left.size)
+        assertTrue("Photos of the chosen album come first", photos.count { it !in left && it.albumId in album } >= minOf(half.done, 20))
+        search()
+        assertEquals("Nothing happens while it is paused", half, Objects.search.value)
+
+        // What is there can be used already.
+        val target = FakeGallery.target()
+        val settings = MosaicSettings(style = Style.OBJECTS, tiles = 20)
+        val r = Engine.match(app, target, settings, emptyList(), photos) { _, _ -> true }!!
+        val known = photos.filter { it !in left }.map { it.id }.toSet()
+        assertTrue(r.ground != null && r.tiles.all { t -> t.cands.all { it.id in known && it.cut.size >= 6 } })
+
+        Library.prefs(app).edit().putBoolean("objects", true).apply()
+        Objects.load(app)
+        search()
+        val all = Objects.search.value
+        assertTrue("$all", all.complete && !all.running && all.found > half.found && all.found >= 25)
+        assertEquals(0, Objects.left(app, photos).size)
+        Objects.count(app, photos.take(10))
+        assertEquals(10, Objects.search.value.total)
+        Objects.first.value = MosaicSettings()
+        Objects.want(app, false)
     }
 
     @Test

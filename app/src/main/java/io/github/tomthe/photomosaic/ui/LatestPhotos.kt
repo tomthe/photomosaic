@@ -17,14 +17,13 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import io.github.tomthe.photomosaic.MainViewModel
+import io.github.tomthe.photomosaic.number
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
 private val STEPS = listOf(100, 200, 500, 1_000, 2_000, 3_000, 5_000, 7_500, 10_000, 15_000, 20_000, 30_000, 50_000, 100_000)
-
-fun number(n: Int) = String.format(Locale.getDefault(), "%,d", n)
 
 /** Says which photos are used, for instance "The latest 5,000 of 30,214 photos". */
 fun whichPhotos(vm: MainViewModel) =

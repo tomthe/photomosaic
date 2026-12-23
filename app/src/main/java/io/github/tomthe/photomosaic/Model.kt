@@ -2,6 +2,8 @@ package io.github.tomthe.photomosaic
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import java.util.Locale
+import kotlin.math.roundToInt
 
 val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -12,6 +14,7 @@ enum class Style(val label: String, val hint: String, val count: Int) {
     POLYGONS("Polygons", "Tile borders follow the outlines of the picture", 150),
     COLLAGE("Collage", "Overlapping, tilted photos", 150),
     SEGMENTS("Segments", "Large areas of photos, such as sky, walls or clothes, that have the shapes of the picture", 40),
+    OBJECTS("Objects", "Things that were cut out of your photos, such as people, animals or cups", 130),
     ;
 
     /** Made of pieces with an outline of their own instead of tiles that share the picture among them. */
@@ -51,6 +54,11 @@ data class MosaicSettings(
 data class FocusSpot(val x: Float, val y: Float, val r: Float)
 
 fun tiles(count: Int) = if (count == 1) "1 tile" else "$count tiles"
+fun number(n: Int): String = String.format(Locale.getDefault(), "%,d", n)
+fun duration(millis: Long): String {
+    val minutes = (millis / 60_000f).roundToInt()
+    return if (minutes < 1) "less than a minute" else if (minutes < 60) "about $minutes min" else "about ${minutes / 60} h ${minutes % 60} min"
+}
 
 enum class Status { QUEUED, RUNNING, DONE, FAILED }
 

@@ -41,7 +41,7 @@ object Library {
     val limit: StateFlow<Int> get() = chosenLimit
     private val chosenLimit = MutableStateFlow(0)
 
-    private fun prefs(context: Context) = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+    fun prefs(context: Context) = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
     fun loadLimit(context: Context) { chosenLimit.value = prefs(context).getInt("latest", 0) }
     fun setLimit(context: Context, count: Int) {
         prefs(context).edit().putInt("latest", count).apply()
@@ -167,11 +167,11 @@ object Library {
 
     fun pixels(b: Bitmap) = IntArray(b.width * b.height).also { b.getPixels(it, 0, b.width, 0, 0, b.width, b.height) }
 
-    /** Photos missing from the index or changed since they were indexed. */
-    fun outdated(context: Context, photos: List<Photo>): List<Photo> {
-        val e = Engine.entries(Engine.handle(context))
+    /** Photos missing from the index or changed since they were indexed, or searched for [objects]. */
+    fun outdated(context: Context, photos: List<Photo>, objects: Boolean = false): List<Photo> {
+        val e = Engine.entries(Engine.handle(context), objects)
         val known = HashMap<Long, Long>(e.size)
-        for (i in e.indices step 2) known[e[i]] = e[i + 1]
+        for (i in e.indices step 3) known[e[i]] = e[i + 1]
         return photos.filter { known[it.id] != it.modified }
     }
 

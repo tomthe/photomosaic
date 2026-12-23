@@ -24,7 +24,9 @@ import androidx.compose.ui.unit.min
 import io.github.tomthe.photomosaic.FocusSpot
 import io.github.tomthe.photomosaic.Library
 import io.github.tomthe.photomosaic.MainViewModel
+import io.github.tomthe.photomosaic.Objects
 import io.github.tomthe.photomosaic.Style
+import io.github.tomthe.photomosaic.number
 import java.util.Locale
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -132,6 +134,8 @@ private fun Settings(
                 Style.entries.forEach { FilterChip(s.style == it, { vm.settings = s.with(it) }, { Text(it.label) }) }
             }
             Text(s.style.hint, style = MaterialTheme.typography.bodySmall)
+            val search by Objects.search.collectAsState()
+            if (s.style == Style.OBJECTS && !search.complete) ObjectsCard(vm)
         }
         val counts = if (s.style.pieces) TILES.filter { it >= FEWEST_PIECES } else TILES
         val hint = if (s.style.pieces) "Left: large pieces that are easy to recognise. Right: the picture gets more exact. Gaps may need a few more."
@@ -140,7 +144,7 @@ private fun Settings(
             vm.settings = s.copy(tiles = counts[it.roundToInt()])
         }
         if (s.style != Style.GRID) Setting(if (s.style.pieces) "Variety of sizes" else "Variety of tile sizes", percent(s.variation), s.variation, 0f..1f) { vm.settings = s.copy(variation = it) }
-        Setting(
+        if (s.style != Style.OBJECTS) Setting(
             "Match contrast lines", percent(s.lines), s.lines, 0f..1f,
             if (s.style.pieces) "Left: pieces keep the outline they have in their photo. Right: they are cut off at the lines of the picture."
             else "Left: accurate colours. Right: edges in the right place.",

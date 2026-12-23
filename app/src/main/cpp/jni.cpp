@@ -1,5 +1,6 @@
 #include <jni.h>
 #include <chrono>
+#include "objects.h"
 #include "renderer.h"
 
 using namespace mosaic;
@@ -9,6 +10,10 @@ using namespace mosaic;
 struct Library {
     PhotoStore pictures, areas, objects;
     std::timed_mutex finding;  // held while areas are looked for
+    std::unique_ptr<ObjectFinder> finder;
+    std::mutex looking;        // guards what is known about the last target
+    std::vector<uint32_t> target;
+    Subject subject;
 
     explicit Library(const std::string& path)
         : pictures(path), areas(path + ".areas", PhotoStore::PIECES), objects(path + ".objects", PhotoStore::PIECES) {}
@@ -45,10 +50,11 @@ extern "C" JNIEXPORT jboolean JNICALL ENGINE(add)(JNIEnv* env, jobject, jlong h,
     return ok;
 }
 
-// Alternating id, modification time.
-extern "C" JNIEXPORT jlongArray JNICALL ENGINE(entries)(JNIEnv* env, jobject, jlong h) {
+// Id, modification time and number of pieces of each photo that is known, or that was searched for objects.
+extern "C" JNIEXPORT jlongArray JNICALL ENGINE(entries)(JNIEnv* env, jobject, jlong h, jboolean objects) {
     std::vector<jlong> v;
-    for (auto& p : library(h)->pictures.snapshot()->photos()) { v.push_back(p.id); v.push_back(p.mtime); }
+    for (auto& p : (objects ? library(h)->objects : library(h)->pictures).snapshot()->photos())
+        for (int64_t x : {p.id, p.mtime, (int64_t)p.tw}) v.push_back(x);
     jlongArray a = env->NewLongArray((jsize)v.size());
     env->SetLongArrayRegion(a, 0, (jsize)v.size(), v.data());
     return a;
@@ -78,6 +84,32 @@ extern "C" JNIEXPORT jboolean JNICALL ENGINE(findAreas)(JNIEnv* env, jobject, jl
     return updateAreas(*library(h)->pictures.snapshot(), library(h)->areas, toVector(env, ids), go);
 }
 
+// Has to be called once before looking for objects.
+extern "C" JNIEXPORT jboolean JNICALL ENGINE(prepare)(JNIEnv* env, jobject, jlong h, jbyteArray model) {
+    std::vector<jbyte> m(env->GetArrayLength(model));
+    env->GetByteArrayRegion(model, 0, (jsize)m.size(), m.data());
+    library(h)->finder = std::make_unique<ObjectFinder>((const uint8_t*)m.data(), m.size());
+    return library(h)->finder->ok();
+}
+
+// Returns the number of objects, or -1 if the photo isn't in the index yet. No pixels: the photo can't be read.
+extern "C" JNIEXPORT jint JNICALL ENGINE(findObjects)(JNIEnv* env, jobject, jlong h, jlong id, jlong mtime, jintArray px, jint w, jint hgt) {
+    const auto index = library(h)->pictures.snapshot();
+    const int i = index->find(id);
+    if (i < 0) return -1;
+    PackedPieces pieces;
+    if (px && env->GetArrayLength(px) >= (jlong)w * hgt) {
+        std::vector<jint> pixels((size_t)w * hgt);
+        env->GetIntArrayRegion(px, 0, (jsize)pixels.size(), pixels.data());
+        pieces = packPieces(index->image(i), library(h)->finder->find((const uint32_t*)pixels.data(), w, hgt));
+    }
+    library(h)->objects.add(id, mtime, pieces);
+    return pieces.count;
+}
+
+// Frees memory that is only needed while looking for objects.
+extern "C" JNIEXPORT void JNICALL ENGINE(rest)(JNIEnv*, jobject, jlong h) { if (library(h)->finder) library(h)->finder->rest(); }
+
 // Returns the result as JSON, null when cancelled, or a string starting with '!' on errors.
 extern "C" JNIEXPORT jstring JNICALL ENGINE(generate)(JNIEnv* env, jobject, jlong h, jintArray px, jint w, jint hgt,
                                                       jfloatArray params, jfloatArray focus, jlongArray allowed,
@@ -96,7 +128,18 @@ extern "C" JNIEXPORT jstring JNICALL ENGINE(generate)(JNIEnv* env, jobject, jlon
 
     const auto index = library(h)->pictures.snapshot();
     const auto pieces = s.style == STYLE_SEGMENTS ? library(h)->areas.snapshot() : s.style == STYLE_OBJECTS ? library(h)->objects.snapshot() : nullptr;
-    const Result r = generate(*index, reinterpret_cast<uint32_t*>(pixels.data()), w, hgt, s, &ids, progress(env, listener), pieces.get());
+    const auto* target = reinterpret_cast<const uint32_t*>(pixels.data());
+    Subject subject;
+    if (s.style == STYLE_OBJECTS && library(h)->finder) {
+        Library& l = *library(h);
+        std::lock_guard<std::mutex> lock(l.looking);
+        if (l.subject.w != w || l.subject.h != hgt || !std::equal(l.target.begin(), l.target.end(), target)) {
+            l.subject = l.finder->subject(target, w, hgt);
+            l.target.assign(target, target + pixels.size());
+        }
+        subject = l.subject;
+    }
+    const Result r = generate(*index, target, w, hgt, s, &ids, progress(env, listener), pieces.get(), subject.w ? &subject : nullptr);
     if (env->ExceptionCheck() || r.error == "cancelled") return nullptr;
     return env->NewStringUTF(r.error.empty() ? toJson(r, *index).c_str() : ("!" + r.error).c_str());
 }

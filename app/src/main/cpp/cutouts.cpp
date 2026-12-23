@@ -851,7 +851,7 @@ bool Maker::run(Result& result) {
     const float share = 1.f / (float)total;
     std::unordered_set<int> groups;
     for (const Entry& e : entries_) groups.insert(e.group);
-    if (groups.empty()) { result.error = "No pieces"; return true; }
+    if (groups.empty()) { result.error = rules_.zones ? "There are no segments in these photos" : "No objects have been found in these photos yet"; return true; }
     uses_ = std::max(c_.s.maxUses, (int)((float)total * 3 / (float)groups.size()) + 1);
 
     Planes smooth(w_, h_);

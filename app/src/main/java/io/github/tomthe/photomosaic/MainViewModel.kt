@@ -20,6 +20,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -69,6 +70,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var previewNote by mutableStateOf<String?>(null)
         private set
     private data class Wish(val target: Bitmap?, val own: Long, val settings: MosaicSettings, val focus: List<FocusSpot>, val photos: List<Photo>)
+    /** What [preview] was made for, and the same if it can't get any better. */
+    private var previewFor: Wish? = null
     private var previewOf: Wish? = null
     /** Whether some photos haven't been searched for pieces yet. */
     @Volatile private var searchLeft = false
@@ -92,7 +95,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             library = withContext(Dispatchers.IO) { Library.query(app) }
             photos = Library.latest(library)
             MosaicWorker.start(app)
+            searchObjects()
         }
+    }
+
+    /** Shows how far the search for objects is, and goes on with it if the user wants that. */
+    private suspend fun searchObjects() {
+        withContext(Dispatchers.IO) { Objects.count(getApplication(), photos) }
+        ObjectWorker.start(getApplication())
     }
 
     /** From now on only the latest [count] photos are used, 0 = all. */
@@ -101,7 +111,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         Library.setLimit(getApplication(), count)
         photos = Library.latest(library)
         MosaicWorker.start(getApplication())
+        viewModelScope.launch { searchObjects() }
     }
+
+    fun findObjects(on: Boolean) = Objects.want(getApplication(), on)
 
     fun pick(uri: Uri) = viewModelScope.launch {
         val b = withContext(Dispatchers.IO) { runCatching { Library.decode(Library.source(getApplication(), uri), 2048) } }
@@ -133,7 +146,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Matches again after every change of the settings for as long as the settings screen is open. */
     suspend fun keepPreview() {
         val indexing = Library.index.map { it.running }.distinctUntilChanged()
-        combine(snapshotFlow { wish }, indexing) { w, i -> w to i }.collectLatest { (w, indexing) ->
+        val cutting = Objects.search.map { it.running }.distinctUntilChanged()
+        combine(snapshotFlow { wish }, indexing, cutting) { w, i, c ->
+            Triple(w, i, c && w.settings.style == Style.OBJECTS)
+        }.distinctUntilChanged().collectLatest { (w, indexing, cutting) ->
+            if (w.settings.style == Style.OBJECTS) Objects.first.value = w.settings
             if (previewOf == w) {
                 sharpen()
                 return@collectLatest
@@ -146,6 +163,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 try {
                     delay(120)  // while a slider is moving
                     if (makePreview(w, w.target, patience)) previewOf = w
+                    previewFor = w
                 } finally {
                     previewing = false
                     searching = null
@@ -154,9 +172,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     patience *= 3
                     continue
                 }
+                val found = Objects.search.value.found
                 sharpen()
-                if (previewOf != null || !indexing) break
-                delay(3_000)  // then there are more photos to choose from
+                if (previewOf != null || !indexing && !cutting) break
+                // Until there is more to choose from.
+                if (indexing) delay(3_000) else Objects.search.first { it.complete || it.found > found * 1.2f + 5 }
             }
         }
     }
@@ -180,6 +200,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     searching = JobProgress(stage, f)
                     isActive && System.currentTimeMillis() < until
                 }
+                if (w.settings.style == Style.OBJECTS) complete = complete && Objects.left(app, Library.select(w.photos, w.settings)).isEmpty()
                 complete = complete && !searchLeft
                 val began = System.nanoTime()
                 val result = Engine.match(app, target, w.settings, w.focus, w.photos, w.own) { _, _ -> isActive }
@@ -187,12 +208,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val millis = (System.nanoTime() - began) / 1_000_000
                 Preview(result!!, Renderer(app).sketch(result, SKETCH), Library.select(w.photos, w.settings).size, millis)
             }
-            previewNote = if (complete) null else "Made from the photos ${if (searchLeft) "searched" else "indexed"} so far"
+            previewNote = when {
+                complete -> null
+                w.settings.style == Style.OBJECTS -> "Made from the objects found so far"
+                else -> "Made from the photos ${if (searchLeft) "searched" else "indexed"} so far"
+            }
         } catch (e: CancellationException) {  // is an IllegalStateException, too
             throw e
         } catch (e: IllegalStateException) {
             preview = null
-            previewNote = if (complete || searchLeft) e.message else "Waiting for the first photos to be indexed"
+            previewNote = if (complete || searchLeft || w.settings.style == Style.OBJECTS) e.message else "Waiting for the first photos to be indexed"
         }
         return complete
     }
@@ -201,7 +226,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val t = target ?: return
         prefs.edit().putString("last", json.encodeToString(MosaicSettings.serializer(), settings)).apply()
         val (s, f, o) = Triple(settings, focus, own)
-        val ready = preview.takeIf { previewOf == wish }
+        // The search for objects may take hours, so what is there now has to do.
+        val ready = preview.takeIf { previewOf == wish || s.style == Style.OBJECTS && previewFor == wish }
         viewModelScope.launch {
             withContext(Dispatchers.IO) { projects.create(t, s, f, ready, o) }
             MosaicWorker.start(getApplication())

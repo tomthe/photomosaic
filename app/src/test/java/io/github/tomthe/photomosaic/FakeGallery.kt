@@ -76,6 +76,11 @@ class FakeGallery(private var files: List<File>) : ContentProvider() {
                 val c = Canvas(b)
                 c.drawColor(color())
                 repeat(3) { c.drawRect(r.nextFloat() * 300, r.nextFloat() * 300, 400f, 400f, Paint().apply { color = color() }) }
+                if (i % 2 == 1) {  // something that can be cut out
+                    val (w, h) = 60 + r.nextFloat() * 60 to 45 + r.nextFloat() * 50
+                    c.rotate(r.nextFloat() * 180, b.width / 2f, b.height / 2f)
+                    c.drawOval(b.width / 2 - w, b.height / 2 - h, b.width / 2 + w, b.height / 2 + h, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = color() })
+                }
                 File(app.cacheDir, "p$i.jpg").also { f -> f.outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 90, it) } }
             }
         }

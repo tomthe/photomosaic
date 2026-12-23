@@ -1,23 +1,16 @@
 package io.github.tomthe.photomosaic
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
 import android.content.Context
-import android.content.Intent
-import android.content.pm.ServiceInfo
 import android.graphics.BitmapFactory
 import android.util.Log
-import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
-import androidx.work.ForegroundInfo
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.sync.Mutex
@@ -25,12 +18,15 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** Brings the photo index up to date, then works through the queue. */
-class MosaicWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
-    private val app = context.applicationContext as App
+class MosaicWorker(context: Context, params: WorkerParameters) : VisibleWorker(context, params, 1) {
     private val projects = app.projects
-    private var notified = 0L
 
-    override suspend fun doWork(): Result = withContext(Dispatchers.Default) { exclusive.withLock { work() } }
+    override suspend fun doWork(): Result = withContext(Dispatchers.Default) {
+        exclusive.withLock {
+            busy.value = true
+            try { work() } finally { busy.value = false }
+        }
+    }
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private suspend fun work(): Result {
@@ -106,35 +102,9 @@ class MosaicWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         foreground("$stage, ${projects.all.value.count { it.status == Status.QUEUED }} more in the queue", f)
     }
 
-    private suspend fun foreground(text: String, fraction: Float) {
-        val now = System.currentTimeMillis()
-        if (now - notified < 700) return
-        notified = now
-        // Refused when started from the background; the work then simply runs without the notification.
-        try {
-            setForeground(info(text, fraction))
-        } catch (e: CancellationException) {  // is an IllegalStateException, too
-            throw e
-        } catch (e: IllegalStateException) {
-            Log.w("Mosaic", "No foreground service", e)
-        }
-    }
-
-    override suspend fun getForegroundInfo() = info("Working", -1f)
-
-    private fun info(text: String, fraction: Float): ForegroundInfo {
-        app.getSystemService(NotificationManager::class.java)
-            .createNotificationChannel(NotificationChannel(CHANNEL, "Mosaic queue", NotificationManager.IMPORTANCE_LOW))
-        val open = PendingIntent.getActivity(app, 0, Intent(app, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        val n = Notification.Builder(app, CHANNEL).setSmallIcon(R.drawable.ic_notification).setContentTitle("Photomosaic")
-            .setContentText(text).setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
-            .setProgress(100, (fraction * 100).toInt(), fraction < 0).build()
-        return ForegroundInfo(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-    }
-
     companion object {
-        private const val CHANNEL = "queue"
         private val exclusive = Mutex()
+        val busy = MutableStateFlow(false)
 
         fun start(context: Context) {
             // Appending instead of keeping: a job added while the worker is finishing must not be missed.
