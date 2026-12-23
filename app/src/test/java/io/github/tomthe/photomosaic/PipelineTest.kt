@@ -161,17 +161,20 @@ class PipelineTest {
         val photos = Library.query(app)
         Library.sync(app, photos) {}
         Engine.findSegments(app, photos) { _, _ -> true }
+        // Three large areas and eight equal spots.
         val target = Bitmap.createBitmap(800, 600, Bitmap.Config.ARGB_8888)
         val c = Canvas(target)
         fun paint(r: Int, g: Int, b: Int) = Paint().apply { color = Color.rgb(r, g, b) }
         c.drawColor(Color.rgb(60, 90, 160))
-        c.drawRect(0f, 380f, 800f, 600f, paint(30, 30, 30))
-        c.drawRect(0f, 0f, 260f, 420f, paint(220, 120, 50))
-        c.drawCircle(560f, 180f, 45f, paint(110, 150, 190))
-        fun pieces(focus: List<FocusSpot>) = Engine.match(app, target, MosaicSettings(style = Style.SEGMENTS, tiles = 5), focus, photos) { _, _ -> true }!!
-            .tiles.count { hypot(it.cx - 560 / 800f, it.cy - 180 / 800f) < .03f && it.w < .4f }
-        assertEquals(0, pieces(emptyList()))
-        assertTrue(pieces(listOf(FocusSpot(560 / 800f, 180 / 800f, .07f))) > 0)
+        c.drawRect(0f, 420f, 800f, 600f, paint(30, 30, 30))
+        c.drawRect(0f, 0f, 220f, 460f, paint(220, 120, 50))
+        val spots = List(8) { 300f + it % 4 * 130 to 120f + it / 4 * 170 }
+        for ((x, y) in spots) c.drawCircle(x, y, 40f, paint(170, 200, 220))
+        val without = spots.filter { (x, y) ->
+            val r = Engine.match(app, target, MosaicSettings(style = Style.SEGMENTS, tiles = 6), listOf(FocusSpot(x / 800, y / 800, .06f)), photos) { _, _ -> true }!!
+            r.tiles.none { hypot(it.cx - x / 800, it.cy - y / 800) < .03f }
+        }
+        assertEquals(emptyList<Any>(), without)
     }
 
     @Test

@@ -22,6 +22,7 @@ constexpr float MAIN = .65f, GAPS = .85f;          // shares of the pieces that 
 constexpr float WIDE = .01f;                       // radius of gaps that catch the eye, as a fraction of the picture's size
 constexpr float WRONG = 200;                       // squared difference that calls for a correction
 constexpr float EMPTY = 1000;                      // and what a place without a piece counts there
+constexpr int OWN = 3;                             // pieces that every important place may get, however few there are
 
 // What things cost, in squared differences per pixel.
 struct Rules {
@@ -153,6 +154,9 @@ private:
     void correct(int most, float smallest, float largest);
     bool put(std::vector<Match> from, const Region& r, bool top, float limit = 1e30f);
 
+    // How much a segment matters according to its centre, and whether that lies in an important place.
+    float matters(const SegmentTree::Node& a) const { return importance(c_, a.x * field_.k, a.y * field_.k); }
+    bool focused(const SegmentTree::Node& a) const { return !c_.s.focus.empty() && matters(a) > 8.9f; }
     Region region(int node) const;
     Region marked(const std::vector<int>& pixels);
     std::vector<Match> scan(const Region& r, bool top, int keep) const;
@@ -680,7 +684,10 @@ bool Maker::search() {
     const float share = 1.f / (float)c_.s.tiles, smallest = std::max(.0004f, .06f * share) * (float)n_;
     found_.assign(tree_.nodes.size(), {});
     std::vector<int> todo;
-    for (int i = 0; i < (int)tree_.nodes.size(); i++) if (tree_.nodes[i].area >= smallest) todo.push_back(i);
+    for (int i = 0; i < (int)tree_.nodes.size(); i++) {
+        const auto& a = tree_.nodes[i];
+        if (a.area >= smallest || (a.area >= .0004f * (float)n_ && focused(a))) todo.push_back(i);
+    }
     std::sort(todo.begin(), todo.end(), [&](int a, int b) { return tree_.nodes[a].area > tree_.nodes[b].area; });
     return parallelFor((int)todo.size(), 1, [&](int i, int, int) { found_[todo[i]] = scan(region(todo[i]), false, KEEP); },
                        [&](float f) { return c_.progress("Searching the library", f); });
@@ -694,7 +701,7 @@ std::vector<double> Maker::prices() const {
     std::vector<float> matter(zone_.size());
     for (size_t i = 0; i < nodes.size(); i++) {
         const auto& a = nodes[i];
-        if (a.left < 0) { leaf[a.from] = (int)i; matter[a.from] = importance(c_, a.x * field_.k, a.y * field_.k); }
+        if (a.left < 0) { leaf[a.from] = (int)i; matter[a.from] = matters(a); }
     }
     std::vector<double> price(nodes.size(), 1e18);
     parallelFor((int)nodes.size(), 16, [&](int b, int e, int) {
@@ -728,8 +735,7 @@ std::vector<double> Maker::prices() const {
                     all += t.area * d; sum += t.area * d * matter[k];
                 }
             }
-            const double centre = importance(c_, a.x * field_.k, a.y * field_.k);
-            price[i] = found_[i][0].cost * std::max(centre, all > 0 ? sum / all : 1) * (a.part ? 2 : 1);
+            price[i] = found_[i][0].cost * std::max<double>(matters(a), all > 0 ? sum / all : 1) * (a.part ? 2 : 1);
         }
     });
     return price;
@@ -877,7 +883,10 @@ void Maker::underlay() {
 void Maker::correct(int most, float smallest, float largest) {
     std::vector<char> done(tree_.nodes.size());
     std::vector<double> sum;
-    while (most > 0) {
+    float widest = 0;  // area of the largest important place
+    for (auto& f : c_.s.focus) widest = std::max(widest, (float)M_PI * f.r * f.r * (float)w_ * (float)w_);
+    const int limit = std::max(most, OWN * (int)c_.s.focus.size());
+    for (int count = 0; count < limit;) {
         sum.assign(zone_.size() + 1, 0);
         for (size_t i = 0; i < n_; i++) sum[(state_[i] & RANK) + 1] += state_[i] & OPEN ? EMPTY : error_[i];
         for (size_t i = 1; i < sum.size(); i++) sum[i] += sum[i - 1];
@@ -885,14 +894,15 @@ void Maker::correct(int most, float smallest, float largest) {
         double much = 0;
         for (size_t i = 0; i < tree_.nodes.size(); i++) {
             const auto& a = tree_.nodes[i];
-            if (done[i] || found_[i].empty() || a.area < smallest || a.area > largest) continue;
-            const double e = (sum[a.to] - sum[a.from]) / a.area - WRONG, v = e * std::sqrt(a.area) * importance(c_, a.x * field_.k, a.y * field_.k);
+            if (done[i] || found_[i].empty()) continue;
+            if (focused(a) ? a.area > std::max(largest, widest) : count >= most || a.area < smallest || a.area > largest) continue;
+            const double e = (sum[a.to] - sum[a.from]) / a.area - WRONG, v = e * std::sqrt(a.area) * matters(a);
             if (e > 0 && v > much) { much = v; worst = (int)i; }
         }
         if (worst < 0) break;
         done[worst] = 1;
         const auto& a = tree_.nodes[worst];
-        most -= put(found_[worst], region(worst), true, (float)(sum[a.to] - sum[a.from]) - .5f * WRONG * a.area);
+        count += put(found_[worst], region(worst), true, (float)(sum[a.to] - sum[a.from]) - .5f * WRONG * a.area);
     }
 }
 

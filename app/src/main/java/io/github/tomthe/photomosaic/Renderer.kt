@@ -74,8 +74,11 @@ class Renderer(private val context: Context) {
     suspend fun redraw(result: MosaicResult, tile: Int, mosaic: Bitmap) {
         val w = mosaic.width.toFloat()
         val t = result.tiles[tile]
-        // Any other candidate may have been there before.
-        val b = RectF().apply { for (p in if (t.chosen.cut.isEmpty()) listOf(t.chosen) else t.cands) union(bounds(t, w, p)) }
+        val b = bounds(t, w)
+        if (t.chosen.cut.isNotEmpty()) {  // any other piece with its shadow may have been there before
+            for (p in t.cands) b.union(bounds(t, w, p))
+            b.inset(-REACH * w, -REACH * w)
+        }
         val r = Rect(floor(b.left).toInt(), floor(b.top).toInt(), ceil(b.right).toInt(), ceil(b.bottom).toInt())
         if (!r.intersect(0, 0, mosaic.width, mosaic.height)) return
         val area = Area(r.left, r.top, r.width(), r.height(), w)
