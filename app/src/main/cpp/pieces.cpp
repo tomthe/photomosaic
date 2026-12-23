@@ -95,6 +95,24 @@ std::vector<Piece> findAreas(const Image& photo) {
     return r;
 }
 
+bool updateAreas(const Snapshot& pictures, PhotoStore& areas, const std::vector<int64_t>& ids, const Progress& progress) {
+    const auto known = areas.snapshot();
+    std::vector<int> todo;
+    for (int64_t id : ids) {
+        const int i = pictures.find(id), k = known->find(id);
+        if (i >= 0 && (k < 0 || known->photos()[k].mtime != pictures.photos()[i].mtime)) todo.push_back(i);
+    }
+    if (todo.empty()) return true;
+    const float before = (float)(ids.size() - todo.size()) / (float)ids.size();
+    return parallelFor((int)todo.size(), 8, [&](int b, int e, int) {
+        for (int k = b; k < e; k++) {
+            const auto& p = pictures.photos()[todo[k]];
+            const Image im = pictures.image(todo[k]);
+            areas.add(p.id, p.mtime, im.w ? packPieces(im, findAreas(im)) : PackedPieces{});
+        }
+    }, [&](float f) { return !progress || progress("Finding segments", before + (1 - before) * f); });
+}
+
 PackedPieces packPieces(const Image& photo, const std::vector<Piece>& pieces) {
     PackedPieces r;
     std::vector<uint16_t> points;

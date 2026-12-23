@@ -39,7 +39,7 @@ def draw(canvas, tile, cand, files, W, size=700):
     A = np.array([[c, -s], [s, c]]) @ np.diag([m, 1]) @ np.array([[ca, sa], [-sa, ca]]) * k
     centre, spot = np.array([tile["cx"] * W, tile["cy"] * W]), np.array([cand["x"] * pw, cand["y"] * ph])
     polys = [np.reshape(tile["poly"], (-1, 2)) * W] if tile["poly"] else []
-    if "cut" in cand: polys.append((np.reshape(cand["cut"], (-1, 2)) * [pw, ph] - spot) @ np.linalg.inv(A).T + centre)
+    if "cut" in cand: polys.append(np.reshape(cand["cut"], (-1, 2)) * W)
     if not polys: polys = [np.array([[-tw, -th], [tw, -th], [tw, th], [-tw, th]]) / 2 @ np.array([[ca, sa], [-sa, ca]]) + centre]
     x0, y0 = np.maximum(0, np.max([p.min(0) for p in polys], 0)).astype(int).tolist()
     x1, y1 = np.minimum(canvas.size, np.ceil(np.min([p.max(0) for p in polys], 0))).astype(int).tolist()
@@ -61,18 +61,21 @@ def draw(canvas, tile, cand, files, W, size=700):
         mask = mask * (np.asarray(big.resize((x1 - x0, y1 - y0), Image.BOX), np.float32) / 255)
     canvas.paste(Image.fromarray(a.clip(0, 255).astype(np.uint8)), (x0, y0), Image.fromarray((mask * 255 + .5).astype(np.uint8)))
 
-def ground(target, size):
-    """What tiny gaps between cut-out pieces show."""
-    return target.convert("RGB").resize((96, max(2, 96 * target.height // target.width)), Image.BOX).resize(size, Image.BILINEAR)
+def canvas(res, W):
+    """The background: what tiny gaps between pieces show."""
+    size = W, round(W / res["aspect"])
+    if "ground" not in res: return Image.new("RGB", size)
+    a = np.reshape(np.array(res["ground"]["px"], np.int64), (-1, res["ground"]["w"]))
+    return Image.fromarray(np.stack([a >> 16 & 255, a >> 8 & 255, a & 255], -1).astype(np.uint8)).resize(size, Image.BILINEAR)
 
 def run(work, target, out, *opts):
     im = load(target, 1024); raw = out + ".raw"
     open(raw, "wb").write(struct.pack("<ii", *im.size) + argb(im))
     subprocess.run([CLI, "run", work + "/store.bin", raw, out + ".json", *opts], check=True); os.remove(raw)
     res = json.load(open(out + ".json")); files = json.load(open(work + "/files.json"))
-    W = int(os.environ.get("WIDTH", "1600")); canvas = ground(im, (W, round(W / res["aspect"])))
-    for t in res["tiles"]: draw(canvas, t, t["cands"][0], files, W)
-    canvas.save(out, quality=92)
+    W = int(os.environ.get("WIDTH", "1600")); picture = canvas(res, W)
+    for t in res["tiles"]: draw(picture, t, t["cands"][0], files, W)
+    picture.save(out, quality=92)
 
 if __name__ == "__main__":
     {"index": index, "run": run}[sys.argv[1]](*sys.argv[2:])

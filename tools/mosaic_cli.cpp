@@ -5,6 +5,7 @@
 //                                       {float x, y as fractions of the photo}}}, for style=5 in STORE.objects
 //   mosaic_cli run STORE TARGET OUT.json [key=value ...]    TARGET: {int32 w, int32 h, w*h ARGB}
 //     sketch=WIDTH also writes OUT.json.raw, drawn from the index: {int32 w, int32 h, w*h ARGB}
+//     bare=1 shows the gaps between the tiles in pink
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -22,16 +23,12 @@ int main(int argc, char** argv) {
         remove(argv[3]);
         PhotoStore out(argv[3], PhotoStore::PIECES);
         const auto s = store.snapshot();
-        std::atomic<int> pieces{0};
-        parallelFor((int)s->photos().size(), 8, [&](int b, int e, int) {
-            for (int i = b; i < e; i++) {
-                const Image im = s->image(i);
-                const PackedPieces p = im.w ? packPieces(im, findAreas(im)) : PackedPieces{};
-                pieces += p.count;
-                out.add(s->photos()[i].id, s->photos()[i].mtime, p);
-            }
-        });
-        printf("%d pieces from %zu photos in %.1fs\n", (int)pieces, s->photos().size(), sec());
+        std::vector<int64_t> ids;
+        for (auto& p : s->photos()) ids.push_back(p.id);
+        updateAreas(*s, out, ids, nullptr);
+        int pieces = 0;
+        for (auto& p : out.snapshot()->photos()) pieces += p.tw;
+        printf("%d pieces from %zu photos in %.1fs\n", pieces, s->photos().size(), sec());
         return 0;
     }
     std::ifstream in(argv[argc > 4 && !strcmp(argv[1], "pieces") ? 4 : 3], std::ios::binary);
@@ -66,7 +63,7 @@ int main(int argc, char** argv) {
     std::vector<uint32_t> px((size_t)d[0] * d[1]);
     in.read((char*)px.data(), px.size() * 4);
     Settings s;
-    int limit = 0, sketch = 0, without = -1;
+    int limit = 0, sketch = 0, bare = 0;
     std::vector<uint8_t> subject; int32_t sd[2] = {0, 0};
     for (int i = 5; i < argc; i++) {
         char k[32]; float v;
@@ -82,11 +79,11 @@ int main(int argc, char** argv) {
         else if (n == "uses") s.maxUses = (int)v; else if (n == "zoom") s.zoom = v; else if (n == "style") s.style = (int)v;
         else if (n == "lively") s.lively = v; else if (n == "whole") s.whole = v; else if (n == "fx") s.focus.push_back({v, 0, .1f});
         else if (n == "fy") s.focus.back().y = v; else if (n == "fr") s.focus.back().r = v;
-        else if (n == "limit") limit = (int)v; else if (n == "without") without = (int)v; else if (n == "sketch") sketch = (int)v; else { printf("unknown %s\n", k); return 1; }
+        else if (n == "limit") limit = (int)v; else if (n == "own") s.own = (int)v; else if (n == "sketch") sketch = (int)v; else if (n == "bare") bare = (int)v; else { printf("unknown %s\n", k); return 1; }
     }
     const auto index = store.snapshot();
     std::unordered_set<int64_t> allowed;
-    for (auto& p : index->photos()) if ((!limit || (int)allowed.size() < limit) && p.id != without) allowed.insert(p.id);
+    for (auto& p : index->photos()) if (!limit || (int)allowed.size() < limit) allowed.insert(p.id);
     PhotoStore cuts(std::string(argv[2]) + (s.style == STYLE_OBJECTS ? ".objects" : ".areas"), PhotoStore::PIECES);
     const auto pieces = s.style >= STYLE_SEGMENTS ? cuts.snapshot() : nullptr;
     t0 = std::chrono::steady_clock::now();
@@ -103,18 +100,26 @@ int main(int argc, char** argv) {
         double a = t.tile.w * t.tile.h; cost += a * t.cands[0].cost; area += a;
         most = std::max(most, ++uses[t.cands[0].photo]);
     }
-    printf("total %.2fs tiles=%zu error=%.1f distinct=%zu maxuse=%d %s\n", sec(), r.tiles.size(), cost / std::max(1., area),
-           uses.size(), most, r.error.c_str());
+    const double total = sec();
+    // How much of the picture no tile covers.
+    const int32_t probe[2] = {400, (int32_t)((int64_t)400 * d[1] / d[0])};
+    std::vector<uint32_t> cover((size_t)probe[0] * probe[1]);
+    for (auto& t : r.tiles)
+        drawTile({cover.data(), 0, 0, probe[0], probe[1], 400.f}, place(r, t.tile, t.cands[0], *index), (const Pixels*)nullptr, s.style >= STYLE_COLLAGE);
+    double open = 0;
+    for (uint32_t px : cover) open += 1 - (px >> 24) / 255.;
+    printf("total %.2fs tiles=%zu error=%.1f distinct=%zu maxuse=%d open=%.2f%% %s\n", total, r.tiles.size(), cost / std::max(1., area),
+           uses.size(), most, 100 * open / (double)cover.size(), r.error.c_str());
     std::ofstream(argv[4]) << toJson(r, *index);
     if (sketch) {
         int32_t size[2] = {sketch, (int32_t)((int64_t)sketch * d[1] / d[0])};
         std::vector<uint32_t> out((size_t)size[0] * size[1]);
         began = sec();
-        if (pieces) {
-            // Tiny gaps between the pieces show the colours of the target.
+        if (bare) std::fill(out.begin(), out.end(), 0xffff00ff);
+        else if (!r.ground.empty()) {
+            const Pixels ground{r.ground.data(), r.groundW, r.groundH};
             const float a = (float)d[1] / (float)d[0];
-            const OwnedImage ground = buildImage(px.data(), d[0], d[1], 96, std::max(2, (int)(96 * a)), 1);
-            drawTile({out.data(), 0, 0, size[0], size[1], (float)sketch}, {.5f, a / 2, 1, a, 0, .5f, .5f, 1, 0, false, {1, 128, {}, {}, {}}, {}, {}}, ground.img, false);
+            drawTile({out.data(), 0, 0, size[0], size[1], (float)sketch}, {.5f, a / 2, 1, a, 0, .5f, .5f, 1, 0, false, {1, 128, {}, {}, {}}, {}, {}}, &ground, false);
         }
         for (auto& t : r.tiles)
             drawTile({out.data(), 0, 0, size[0], size[1], (float)sketch}, place(r, t.tile, t.cands[0], *index), index->image(t.cands[0].photo),

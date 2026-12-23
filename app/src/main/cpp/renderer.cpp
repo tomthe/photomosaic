@@ -6,8 +6,8 @@ namespace mosaic {
 
 namespace {
 
-constexpr float SHADOW = .0018f;  // blur of collage shadows as a fraction of the mosaic's width
-constexpr float SHADE = .44f;     // and their strength
+constexpr float SHADOW = .0018f;                // blur of shadows as a fraction of the mosaic's width
+constexpr float SHADE = .44f, CUT_SHADE = .3f;  // their strength for whole photos and for pieces of them
 
 typedef uint32_t v8u __attribute__((vector_size(32)));
 constexpr int A = 24, R = 16, G = 8, B = 0;  // positions in a pixel
@@ -18,6 +18,13 @@ inline v8f channel(v8u px, int shift) { return __builtin_convertvector((v8i)((px
 inline v8u pack(v8f r, v8f g, v8f b, v8f a) {
     auto byte = [](v8f v) { return (v8u)__builtin_convertvector(min8(max8(v, v8f{}), splat8(255)) + .5f, v8i); };
     return byte(r) << R | byte(g) << G | byte(b) << B | byte(a) << A;
+}
+
+inline void darken(uint32_t* out, int n, v8f keep) {
+    v8u px{};
+    std::memcpy(&px, out, 4 * (size_t)n);
+    px = pack(channel(px, R) * keep, channel(px, G) * keep, channel(px, B) * keep, channel(px, A));
+    std::memcpy(out, &px, 4 * (size_t)n);
 }
 
 // Darkens the canvas like a blurred rectangle with half the sides hw and hh, all in pixels.
@@ -35,12 +42,66 @@ void drawShadow(const Canvas& c, float cx, float cy, float hw, float hh, float c
         const float dy = (float)y + .5f - cy;
         for (int x = x0; x < x1; x += 8, out += 8) {
             const v8f dx = __builtin_convertvector(LANES + x, v8f) + (.5f - cx);
-            const v8f keep = 1 - SHADE * inside(dx * cosA + dy * sinA, hw) * inside(dy * cosA - dx * sinA, hh);
-            const size_t bytes = 4 * (size_t)std::min(8, x1 - x);
-            v8u px{};
-            std::memcpy(&px, out, bytes);
-            px = pack(channel(px, R) * keep, channel(px, G) * keep, channel(px, B) * keep, channel(px, A));
-            std::memcpy(out, &px, bytes);
+            darken(out, std::min(8, x1 - x), 1 - SHADE * inside(dx * cosA + dy * sinA, hw) * inside(dy * cosA - dx * sinA, hh));
+        }
+    }
+}
+
+// The same for any shape. It is blurred on a coarse grid, which lies the same way whatever part of a mosaic is drawn.
+void drawShadow(const Canvas& c, const std::vector<Pt>& outline, const std::vector<Pt>& clip) {
+    static constexpr int KERNEL[7] = {1, 6, 15, 20, 15, 6, 1}, EDGE = 4, ONE = 1 << 10;
+    const float cell = std::max(.5f, SHADOW * c.scale) / 1.22f;  // the kernel's standard deviation is 1.22
+    auto first = [&](int v) { return (int)std::floor((float)v / cell) - EDGE; };
+    auto shape = [&](std::vector<Pt> p) {
+        for (Pt& v : p) v = {v.x / cell, v.y / cell};
+        return Coverage(p, first(c.top), first(c.top + c.h) + 2 * EDGE + 1, first(c.left), first(c.left + c.w) + 2 * EDGE + 1);
+    };
+    Coverage cover = shape(outline);
+    if (!clip.empty()) cover.clip(shape(clip));
+    const int w = cover.x1 - cover.x0 + 2 * EDGE, h = cover.y1 - cover.y0 + 2 * EDGE;
+    std::vector<int> a((size_t)w * h), b(a.size()), line(w);
+    for (int y = EDGE; y < h - EDGE; y++)
+        for (int x = EDGE; x < w - EDGE; x++) {
+            const int v = (int)(cover.row(y - EDGE + cover.y0)[x - EDGE] * ONE + .5f);
+            if (v) for (int k = 0; k < 7; k++) a[(size_t)y * w + x + k - 3] += KERNEL[k] * v;
+        }
+    for (int y = EDGE; y < h - EDGE; y++)
+        for (int k = 0; k < 7; k++)
+            for (int x = 0; x < w; x++) b[(size_t)(y + k - 3) * w + x] += KERNEL[k] * a[(size_t)y * w + x];
+
+    // Between its cells the grid is interpolated, in steps of 1/256.
+    auto position = [&](int v, int origin, int& part) {
+        const float p = ((float)v + .5f) / cell - .5f, whole = std::floor(p);
+        part = (int)((p - whole) * 256);
+        return (int)whole - origin + EDGE;
+    };
+    std::vector<int> index, part;
+    int x0 = c.left;
+    for (int x = c.left; x < c.left + c.w; x++) {
+        int f;
+        const int i = position(x, cover.x0, f);
+        if (i < 0) { x0 = x + 1; continue; }
+        if (i + 1 >= w) break;
+        index.push_back(i); part.push_back(f);
+    }
+    const int n = (int)index.size();
+    index.resize(n + 8); part.resize(n + 8);
+    for (int y = c.top; y < c.top + c.h; y++) {
+        int f;
+        const int j = position(y, cover.y0, f);
+        if (j < 0 || j + 1 >= h) continue;
+        const int *p = &b[(size_t)j * w], *q = p + w;
+        int most = 0;
+        for (int i = 0; i < w; i++) { line[i] = (p[i] * (256 - f) + q[i] * f) >> 8; most |= line[i]; }
+        if (!most) continue;
+        uint32_t* out = c.d + (size_t)(y - c.top) * c.w + (x0 - c.left);
+        for (int x = 0; x < n; x += 8) {
+            v8i s;
+            for (int k = 0; k < 8; k++) {
+                const int* e = &line[index[x + k]];
+                s[k] = (e[0] * (256 - part[x + k]) + e[1] * part[x + k]) >> 8;
+            }
+            darken(out + x, std::min(8, n - x), 1 - __builtin_convertvector(s, v8f) * (CUT_SHADE / (ONE * 64 * 64)));
         }
     }
 }
@@ -57,13 +118,12 @@ void drawTile(const Canvas& c, const Placed& t, const Pixels* photo, bool overla
     } else {
         for (Pt p : t.poly) outline.push_back({p.x * W, p.y * W});
     }
+    std::vector<Pt> clip(t.clip);
+    for (Pt& v : clip) v = {v.x * W, v.y * W};
     if (overlap && t.poly.empty()) drawShadow(c, cx, cy, hw, hh, ca, sa);
+    else if (overlap) drawShadow(c, outline, clip);
     Coverage cover(outline, c.top, c.top + c.h, c.left, c.left + c.w);
-    if (!t.clip.empty()) {
-        std::vector<Pt> p;
-        for (Pt v : t.clip) p.push_back({v.x * W, v.y * W});
-        cover.clip(Coverage(p, cover.y0, cover.y1, cover.x0, cover.x1));
-    }
+    if (!clip.empty()) cover.clip(Coverage(clip, cover.y0, cover.y1, cover.x0, cover.x1));
     if (photo && (photo->w < 2 || photo->h < 2)) photo = nullptr;
 
     // Position in the tile: (lx, ly) from its centre along its sides. Position in the photo:

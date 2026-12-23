@@ -8,6 +8,7 @@ namespace mosaic {
 
 namespace {
 
+constexpr int GROUND = 96;       // width of the picture that gaps between pieces show
 constexpr int RESULT_KEEP = 24;  // alternatives reported per tile
 constexpr int SCAN_KEEP = 80;    // photos per tile that survive the scan
 constexpr int FINE_KEEP = 40;    // photos per tile that are aligned once more with a closer look
@@ -359,10 +360,10 @@ Result generate(const Snapshot& store, const uint32_t* target, int w, int h, con
                 const Subject* subject) {
     Result r;
     r.w = w; r.h = h;
+    const int own = s.own ? store.find(s.own) : -1;
     std::vector<int> photos;
-    for (size_t i = 0; i < store.photos().size(); i++)
-        if ((!allowed || allowed->count(store.photos()[i].id)) && store.image((int)i).w) photos.push_back((int)i);
-    if (photos.empty()) { r.error = "No usable photos"; return r; }
+    for (int i = 0; i < (int)store.photos().size(); i++)
+        if ((!allowed || allowed->count(store.photos()[i].id) || i == own) && store.image(i).w) photos.push_back(i);
 
     OwnedImage img = buildImage(target, w, h, w, h, Image::MAX_LEVELS);
     const Coder coder(s.colourWeight(), s.lineWeight(), s.slopeC());
@@ -371,9 +372,20 @@ Result generate(const Snapshot& store, const uint32_t* target, int w, int h, con
     auto cancelled = [&] { r.tiles.clear(); r.error = "cancelled"; return r; };
 
     const std::vector<int> group = groupDuplicates(c);
+    if (own >= 0) photos.erase(std::remove_if(photos.begin(), photos.end(), [&](int p) { return group[p] == group[own]; }), photos.end());
+    if (photos.empty()) { r.error = "No usable photos"; return r; }
     if (s.style >= STYLE_SEGMENTS) {
-        if (!pieces) { r.error = "No pieces"; return r; }
-        return cutouts(c, *pieces, group, subject, r) ? r : cancelled();
+        if (!pieces || !cutouts(c, *pieces, group, subject, r)) return cancelled();
+        r.groundW = GROUND; r.groundH = std::max(2, GROUND * h / w);
+        const OwnedImage owned = buildImage(target, w, h, r.groundW, r.groundH, 1);
+        const Image& small = owned.img;
+        for (int i = 0; i < r.groundW * r.groundH; i++) {
+            const int at = i / r.groundW / 2 * small.cb[0].w + i % r.groundW / 2;
+            const float y = small.y[0].d[i], cb = (float)small.cb[0].d[at] - 128, cr = (float)small.cr[0].d[at] - 128;
+            auto level = [](float v) { return (uint32_t)std::clamp(v + .5f, 0.f, 255.f); };
+            r.ground.push_back(255u << 24 | level(y + 1.402f * cr) << 16 | level(y - .344136f * cb - .714136f * cr) << 8 | level(y + 1.772f * cb));
+        }
+        return r;
     }
     const Layouts layouts = makeLayouts(c);
     if (layouts.empty() || layouts[0].empty()) return cancelled();
@@ -420,33 +432,71 @@ Placed place(const Result& r, const Tile& t, const Candidate& c, const Snapshot&
     return o;
 }
 
+// Cuts off what a polygon has outside of a box. All windings inside stay the same.
+static std::vector<Pt> crop(std::vector<Pt> p, Pt lo, Pt hi) {
+    for (int side = 0; side < 4; side++) {
+        float Pt::*axis = side < 2 ? &Pt::x : &Pt::y;
+        const float border = side % 2 ? hi.*axis : lo.*axis, dir = side % 2 ? -1.f : 1.f;
+        std::vector<Pt> q;
+        auto push = [&](Pt v) {
+            // Of several points on the border only the first and the last matter.
+            const size_t n = q.size();
+            if (n > 1 && v.*axis == border && q[n - 1].*axis == border && q[n - 2].*axis == border) q[n - 1] = v; else q.push_back(v);
+        };
+        for (size_t i = 0; i < p.size(); i++) {
+            const Pt a = p[i], b = p[(i + 1) % p.size()];
+            const float da = (a.*axis - border) * dir, db = (b.*axis - border) * dir;
+            if (da >= 0) push(a);
+            if ((da >= 0) == (db >= 0)) continue;
+            const float k = da / (da - db);
+            Pt v{a.x + k * (b.x - a.x), a.y + k * (b.y - a.y)};
+            v.*axis = border;
+            push(v);
+        }
+        p.swap(q);
+    }
+    return p;
+}
+
 // The fields are described in Model.kt.
 std::string toJson(const Result& r, const Snapshot& store) {
     std::string o;
     char b[256];
     auto add = [&](const char* f, auto... v) { int n = std::snprintf(b, sizeof b, f, v...); o.append(b, std::min<int>(n, sizeof b - 1)); };
-    add("{\"aspect\":%.6f,\"tiles\":[", (float)r.w / std::max(1, r.h));
+    auto addAll = [&](const char* name, const std::vector<Pt>& p) {
+        add("\"%s\":[", name);
+        for (size_t i = 0; i < p.size(); i++) add("%s%.5f,%.5f", i ? "," : "", p[i].x, p[i].y);
+        o += "]";
+    };
+    add("{\"aspect\":%.6f,", (float)r.w / std::max(1, r.h));
+    if (!r.ground.empty()) {
+        add("\"ground\":{\"w\":%d,\"px\":[", r.groundW);
+        for (size_t i = 0; i < r.ground.size(); i++) add("%s%d", i ? "," : "", (int)r.ground[i]);
+        o += "]},";
+    }
+    o += "\"tiles\":[";
     for (auto& t : r.tiles) {
-        for (size_t i = 0; i < t.cands.size(); i++) {
-            const Placed p = place(r, t.tile, t.cands[i], store);
-            if (!i) {
-                add("%s{\"cx\":%.6f,\"cy\":%.6f,\"w\":%.6f,\"h\":%.6f,\"a\":%.5f,\"poly\":[", &t == &r.tiles[0] ? "" : ",", p.cx, p.cy,
-                    p.w, p.h, p.angle);
-                const std::vector<Pt>& outline = t.cands[i].cut ? p.clip : p.poly;
-                for (size_t j = 0; j < outline.size(); j++) add("%s%.6f,%.6f", j ? "," : "", outline[j].x, outline[j].y);
-                o += "],\"cands\":[";
-            }
+        std::vector<Placed> all;
+        Pt lo{1e9f, 1e9f}, hi{-1e9f, -1e9f};
+        for (auto& c : t.cands) {
+            all.push_back(place(r, t.tile, c, store));
+            for (Pt v : all.back().poly) { lo = {std::min(lo.x, v.x), std::min(lo.y, v.y)}; hi = {std::max(hi.x, v.x), std::max(hi.y, v.y)}; }
+        }
+        const Placed& f = all[0];
+        const bool cut = t.cands[0].cut != nullptr;
+        add("%s{\"cx\":%.6f,\"cy\":%.6f,\"w\":%.6f,\"h\":%.6f,\"a\":%.5f,", &t == &r.tiles[0] ? "" : ",", f.cx, f.cy, f.w, f.h, f.angle);
+        // Only the surroundings of the pieces matter.
+        addAll("poly", cut ? crop(f.clip, {lo.x - .002f, lo.y - .002f}, {hi.x + .002f, hi.y + .002f}) : f.poly);
+        o += ",\"cands\":[";
+        for (size_t i = 0; i < all.size(); i++) {
+            const Placed& p = all[i];
+            const Recolor& c = p.rc;
             add("%s{\"id\":%lld,\"x\":%.5f,\"y\":%.5f,\"s\":%.5f,\"t\":%.5f,\"m\":%d,", i ? "," : "",
                 (long long)store.photos()[t.cands[i].photo].id, p.x, p.y, p.s, p.theta, p.mirror ? 1 : 0);
-            const Recolor& c = p.rc;
             add("\"g\":%.4f,\"my\":%.2f,\"dy\":%.2f,\"db\":%.2f,\"dr\":%.2f,", c.gain, c.meanY, c.shift[0], c.shift[1], c.shift[2]);
             add("\"sl\":[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f],\"e\":%.2f", c.slopeX[0], c.slopeY[0], c.slopeX[1], c.slopeY[1], c.slopeX[2],
                 c.slopeY[2], t.cands[i].cost);
-            if (t.cands[i].cut) {
-                const char* next = ",\"cut\":[";
-                for (const Pt& v : *t.cands[i].cut) { add("%s%.4f,%.4f", next, v.x, v.y); next = ","; }
-                o += "]";
-            }
+            if (cut) { o += ","; addAll("cut", p.poly); }
             o += "}";
         }
         o += "]}";

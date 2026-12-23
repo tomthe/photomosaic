@@ -1,3 +1,4 @@
+#include <deque>
 #include <random>
 #include "coverage.h"
 #include "cutouts.h"
@@ -17,7 +18,8 @@ constexpr int GRID = 80, TONES = 40;               // their resolution for shape
 constexpr int ROUGH = 160, KEEP = 16;              // pieces per region that survive the first and the second look
 constexpr int REFINE = 22;                         // attempts to improve the place of a piece, four times
 constexpr float ENLARGE = 78;                      // largest scale from the photo in the index to a mosaic of 10 megapixels
-constexpr float MAIN = .8f;                        // share of the pieces that isn't kept for gaps and corrections
+constexpr float MAIN = .65f, GAPS = .85f;          // shares of the pieces that are used before gaps are filled, and after
+constexpr float WIDE = .01f;                       // radius of gaps that catch the eye, as a fraction of the picture's size
 constexpr float WRONG = 1600;                      // squared difference that calls for a correction
 constexpr float EMPTY = 1000;                      // and what a place without a piece counts there
 
@@ -27,7 +29,8 @@ struct Rules {
     float other;    // a part of the piece on neighbouring regions
     float unseen;   // a part of the piece that is hidden or cut off
     float spill;    // a part of the piece across the outline of the subject
-    float strong;   // contrast of lines that pieces are cut off at
+    bool zones;     // whether pieces are cut off at lines
+    float strong;   // with at least this contrast
     float rangeY, rangeC, gainLo, gainHi, tilt, enlarge;
     bool mirror;
 
@@ -41,6 +44,12 @@ struct Rules {
         return leftover(a[0] - b[0], rangeY) + leftover(a[1] - b[1], rangeC) + leftover(a[2] - b[2], rangeC);
     }
 };
+
+float square(const float* a, const float* b) {
+    float d = 0;
+    for (int k = 0; k < 3; k++) d += (a[k] - b[k]) * (a[k] - b[k]);
+    return d;
+}
 
 // Weighted sums over samples of a piece (y) and of the picture below (t), for colours only of the differences.
 struct Sums {
@@ -78,6 +87,8 @@ struct Match {
 // Part of the picture that wants a piece: the superpixels of a segment, or the marked pixels.
 struct Region {
     float x = 0, y = 0, area = 0, mean[3] = {}, axis = 0, stretch = 1;
+    float size = 0;                 // pixels that belong to it, fewer than its area if it has holes
+    float hidden = 1;               // how much of the usual price is asked for hidden parts of a piece
     bool marked = false;
     int from = 0, to = 0;           // ranks of its superpixels
     const uint8_t* show = nullptr;  // 1 for the superpixels on which its piece is visible
@@ -133,6 +144,8 @@ private:
     bool search();
     std::vector<int> choose(int wanted) const;
     int fillGaps(size_t smallest, int most);
+    void underlay();
+    int deepest(const std::vector<int>& pixels, int& middle);
     void correct(int most, float smallest, float largest);
     bool put(std::vector<Match> from, const Region& r, bool top, float limit = 1e30f);
 
@@ -175,13 +188,15 @@ private:
     std::vector<float> error_;                 // squared difference to the picture so far
     SegmentTree tree_;
     std::vector<int> zone_, nodeZone_;         // of every superpixel, and of every node of the tree or -1 if there are several
-    std::vector<std::vector<uint8_t>> shown_, nodeShown_;  // Region::show for zones, and for nodes with several of them
+    std::deque<std::vector<uint8_t>> shown_;
+    std::vector<std::vector<uint8_t>> nodeShown_;  // Region::show for zones, and for nodes with several of them
     std::vector<std::vector<Match>> found_;    // for the nodes of the tree
     std::vector<Entry> entries_;               // ordered by colour
     struct Bin { float lo[3], hi[3]; int from, to; };
     std::vector<Bin> bins_;
     std::vector<int> usage_;                   // of every photo group
     int uses_ = 1;
+    std::vector<int> depth_;                   // 0 except in deepest()
     std::vector<Placed> below_, above_;        // from the top to the bottom, and the other way round
 };
 
@@ -190,8 +205,8 @@ Maker::Maker(const Context& c, const Snapshot& pieces, const std::vector<int>& g
     const Settings& s = c.s;
     const bool things = s.style == STYLE_OBJECTS;
     // Things stay whole. Areas are cut off at the lines, the more the more lines count.
-    const float strong = things || s.lines < .03f ? 1e9f : 52 * std::pow(.23f, s.lines);
-    rules_ = {4500, 450, things ? 700.f : 300.f, things ? 2000.f : 0.f, strong, s.rangeY(), CHROMA * s.rangeC(), s.gainLo(), s.gainHi(),
+    const bool zones = !things && s.lines >= .03f;
+    rules_ = {4500, 450, things ? 700.f : 300.f, things ? 2000.f : 0.f, zones, zones ? 52 * std::pow(.23f, s.lines) : 1e9f, s.rangeY(), CHROMA * s.rangeC(), s.gainLo(), s.gainHi(),
               s.maxTilt * (float)M_PI / 180, ENLARGE * std::sqrt((float)n_ / 1e7f), s.mirror};
     state_.assign(n_, OPEN);
     error_.assign(n_, 0);
@@ -305,7 +320,7 @@ void Maker::readZones() {
 Region Maker::region(int node) const {
     const auto& a = tree_.nodes[node];
     Region r;
-    r.x = a.x; r.y = a.y; r.area = a.area; r.from = a.from; r.to = a.to; r.part = a.part ? SUBJECT : 0;
+    r.x = a.x; r.y = a.y; r.area = r.size = a.area; r.from = a.from; r.to = a.to; r.part = a.part ? SUBJECT : 0;
     r.show = (nodeZone_[node] < 0 ? nodeShown_[node] : shown_[nodeZone_[node]]).data();
     r.mean[0] = a.c[0] + 128; r.mean[1] = a.c[1] * CHROMA / 1.4f; r.mean[2] = a.c[2] * CHROMA / 1.4f;  // see Field
     direction(a.xx, a.yy, a.xy, r.axis, r.stretch);
@@ -315,7 +330,7 @@ Region Maker::region(int node) const {
 // Marks pixels of one zone as a region.
 Region Maker::marked(const std::vector<int>& pixels) {
     Region r;
-    r.marked = true; r.area = (float)pixels.size(); r.show = shown_[zone_[state_[pixels[0]] & RANK]].data(); r.part = state_[pixels[0]] & SUBJECT;
+    r.marked = true; r.area = r.size = (float)pixels.size(); r.show = shown_[zone_[state_[pixels[0]] & RANK]].data(); r.part = state_[pixels[0]] & SUBJECT;
     for (int p : pixels) {
         state_[p] |= MARK;
         float c[3];
@@ -384,13 +399,13 @@ std::vector<Match> Maker::scan(const Region& r, bool top, int keep) const {
             unseen += count(e.cells[k] & ~(o.in[k] | o.other[k]));
         }
         return WINDOW * WINDOW / (CELLS * CELLS) * SIZE[v % SIZES] *
-               (rules_.hole * (float)miss + rules_.other * (float)over + rules_.unseen * (float)unseen);
+               (rules_.hole * (float)miss + rules_.other * (float)over + r.hidden * rules_.unseen * (float)unseen);
     };
     // Ellipses of the same area cover each other the less, the more their stretch differs. Pieces do about the same.
     float differs[256];
     for (int s = 0; s < 256; s++) {
         const float q = std::max(32.f, (float)s) / 32 / r.stretch;
-        differs[s] = .7f * rules_.hole * (1 - 4 / (float)M_PI * std::atan(1 / std::sqrt(std::max(q, 1 / q))));
+        differs[s] = (r.hidden < 1 ? 0 : .7f) * rules_.hole * (1 - 4 / (float)M_PI * std::atan(1 / std::sqrt(std::max(q, 1 / q))));
     }
     // Pieces of similar colour come first. The search ends when the colour alone costs more than what was found.
     std::vector<std::pair<float, int>> order;
@@ -533,8 +548,8 @@ template <int N> float Maker::judge(const Look<N>& l, const Region& r, const Pla
         z.b += m * b; z.bb += m * b * b; z.r += m * q; z.rr += m * q * q;
     });
     const float cell = p.side * p.side / (N * N);
-    return cell * (z.error(rules_) + rules_.other * other + rules_.unseen * unseen + rules_.spill * spill) +
-           rules_.hole * std::max(0.f, r.area - cell * covered);
+    return cell * (z.error(rules_) + rules_.other * other + r.hidden * rules_.unseen * unseen + rules_.spill * spill) +
+           rules_.hole * std::max(0.f, r.size - cell * covered);
 }
 
 // Moves, turns and scales a piece a little until nothing gets better.
@@ -561,7 +576,7 @@ void Maker::refine(Match& m, const Region& r, bool top) const {
             if (v < m.cost) { m.cost = v; m.place = p; }
         }
     }
-    m.cost += e.flaw * r.area;
+    m.cost += e.flaw * r.size;
 }
 
 // A constant and slopes describe how the colours differ, after the contrast has been adapted.
@@ -608,7 +623,7 @@ Candidate Maker::candidate(const Match& m, const Region& r, bool top) const {
     a.photo = e.photo;
     a.xf = {i.x + (m.place.mirror ? -1.f : 1.f) * (c * x + s * y), i.y - s * x + c * y, r.side() / k, m.place.mirror ? m.place.turn : -m.place.turn, m.place.mirror};
     a.rc = recolor(look<32>(e, i), m, r, top);
-    a.cost = m.cost / r.area;
+    a.cost = m.cost / r.size;
     std::vector<Pt> o = outline(e);
     const auto& photo = c_.store.photos()[e.photo];
     for (Pt& v : o) v = {v.x / (float)photo.tw, v.y / (float)photo.th};
@@ -703,6 +718,30 @@ std::vector<int> Maker::choose(int wanted) const {
     return cut;
 }
 
+// The pixel of an area that is farthest from its edge, and how far.
+int Maker::deepest(const std::vector<int>& pixels, int& middle) {
+    depth_.resize(n_);
+    for (int p : pixels) depth_[p] = -1;
+    std::vector<int> ring, next;
+    for (int p : pixels) {
+        int inner = 0;
+        beside(p, [&](int q) { inner += depth_[q] != 0; });
+        if (inner < 4) ring.push_back(p);
+    }
+    for (int p : ring) depth_[p] = 1;
+    int far = 1;
+    middle = pixels[0];
+    while (!ring.empty()) {
+        middle = ring[0];
+        far++;
+        next.clear();
+        for (int p : ring) beside(p, [&](int q) { if (depth_[q] < 0) { depth_[q] = far; next.push_back(q); } });
+        ring.swap(next);
+    }
+    for (int p : pixels) depth_[p] = 0;
+    return far;
+}
+
 // Looks for places that are still empty and puts pieces below what is there, starting with the largest gaps.
 int Maker::fillGaps(size_t smallest, int most) {
     std::vector<std::vector<int>> gaps;
@@ -718,38 +757,70 @@ int Maker::fillGaps(size_t smallest, int most) {
     }
     std::sort(gaps.begin(), gaps.end(), [](auto& a, auto& b) { return a.size() > b.size(); });
     int filled = 0;
-    std::vector<int> depth(n_);
+    const float wide = rules_.zones ? 1e9f : 2 * WIDE * std::sqrt((float)n_);  // zones get an underlay
     for (auto& g : gaps) {
-        if (filled >= most) break;
         g.erase(std::remove_if(g.begin(), g.end(), [&](int p) { return !(state_[p] & OPEN); }), g.end());
         if (g.size() < smallest) continue;
         // The piece is meant for the surroundings of the point that is farthest from the edge of the gap.
-        for (int p : g) depth[p] = -1;
-        std::vector<int> ring, next, near;
-        for (int p : g) {
-            int inner = 0;
-            beside(p, [&](int q) { inner += depth[q] != 0; });
-            if (inner < 4) ring.push_back(p);
-        }
-        for (int p : ring) depth[p] = 1;
-        int far = 1, middle = g[0];
-        while (!ring.empty()) {
-            middle = ring[0];
-            far++;
-            next.clear();
-            for (int p : ring) beside(p, [&](int q) { if (depth[q] < 0) { depth[q] = far; next.push_back(q); } });
-            ring.swap(next);
-        }
-        for (int p : g) {
-            depth[p] = 0;
-            if (std::hypot((float)(p % w_ - middle % w_), (float)(p / w_ - middle / w_)) < 2.4f * (float)far + 3) near.push_back(p);
-        }
+        int middle;
+        const float far = (float)deepest(g, middle);
+        if (filled >= most && far < wide) continue;
+        std::vector<int> near;
+        for (int p : g) if (std::hypot((float)(p % w_ - middle % w_), (float)(p / w_ - middle / w_)) < 2.4f * far + 3) near.push_back(p);
         if (near.size() < smallest) continue;
         const Region r = marked(near);
         filled += put(scan(r, false, KEEP), r, false);
         for (int p : near) state_[p] &= ~MARK;
     }
     return filled;
+}
+
+// Puts large pieces below all others where these leave gaps. One serves all zones of similar colour.
+void Maker::underlay() {
+    const float wide = WIDE * std::sqrt((float)n_);
+    struct Group { std::vector<int> all, open; std::vector<uint8_t> show; float mean[3]; };
+    std::vector<Group> zones(shown_.size()), groups;
+    for (int p = 0; p < (int)n_; p++) {
+        Group& g = zones[zone_[state_[p] & RANK]];
+        g.all.push_back(p);
+        if (state_[p] & OPEN) g.open.push_back(p);
+    }
+    std::vector<int> order;
+    for (size_t z = 0; z < zones.size(); z++) {
+        Group& g = zones[z];
+        int middle;
+        if (g.open.empty() || (float)deepest(g.open, middle) < wide) continue;
+        g.show = shown_[z];
+        const Region r = marked(g.open);
+        for (int p : g.open) state_[p] &= ~MARK;
+        std::copy(r.mean, r.mean + 3, g.mean);
+        order.push_back((int)z);
+    }
+    std::sort(order.begin(), order.end(), [&](int a, int b) { return zones[a].open.size() > zones[b].open.size(); });
+    for (int z : order) {
+        Group& g = zones[z];
+        float least = 1000;
+        Group* same = nullptr;
+        for (Group& o : groups) { const float d = square(o.mean, g.mean); if (d < least) { least = d; same = &o; } }
+        if (!same) { groups.push_back(std::move(g)); continue; }
+        const float a = (float)same->open.size(), b = (float)g.open.size();
+        for (int k = 0; k < 3; k++) same->mean[k] = (a * same->mean[k] + b * g.mean[k]) / (a + b);
+        same->all.insert(same->all.end(), g.all.begin(), g.all.end());
+        same->open.insert(same->open.end(), g.open.begin(), g.open.end());
+        for (size_t k = 0; k < g.show.size(); k++) same->show[k] |= g.show[k];
+    }
+    for (Group& g : groups) {
+        shown_.push_back(std::move(g.show));
+        // The piece should be able to cover everything between the gaps, too.
+        const Region whole = marked(g.all);
+        for (int p : g.all) state_[p] &= ~MARK;
+        Region r = marked(g.open);
+        r.x = whole.x; r.y = whole.y; r.axis = whole.axis; r.stretch = whole.stretch;
+        r.area = std::min(whole.area * 1.2f, .8f * (float)n_);
+        r.hidden = .1f; r.show = shown_.back().data();
+        put(scan(r, false, KEEP), r, false);
+        for (int p : g.open) state_[p] &= ~MARK;
+    }
 }
 
 // Puts small pieces on top where the mosaic still differs most from the picture.
@@ -801,11 +872,13 @@ bool Maker::run(Result& result) {
         const auto left = std::count_if(m.begin(), m.end(), [&](const Match& a) { return !used(entries_[a.entry]); });
         put(left < KEEP / 2 ? scan(r, false, KEEP) : m, r, false);
     }
-    const size_t smallest = (size_t)(std::max(.0004f, .15f * share) * (float)n_);
+    // Without an underlay even small gaps have to be filled.
+    const size_t smallest = (size_t)(std::clamp(.15f * share, .0004f, rules_.zones ? 1.f : .001f) * (float)n_);
     for (int k = 0; k < 6; k++) {
         if (!c_.progress("Placing the pieces", .9f + .02f * (float)k)) return false;
-        if (!fillGaps(smallest, total - (int)below_.size())) break;
+        if (!fillGaps(smallest, (int)std::lround((float)total * GAPS) - (int)below_.size())) break;
     }
+    if (rules_.zones) underlay();
     correct(total - (int)below_.size(), std::max(.0002f, .03f * share) * (float)n_, .5f * share * (float)n_);
 
     // Pieces that aren't visible everywhere get the outline of where they are.

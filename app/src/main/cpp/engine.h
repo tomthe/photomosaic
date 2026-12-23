@@ -26,6 +26,7 @@ struct Settings {
     int style = STYLE_ADAPTIVE;
     float lively = 0.5f;    // 0..1, preference for photos with visible content over plain surfaces
     float whole = 0.4f;     // 0..1, preference for showing as much as possible of each photo
+    int64_t own = 0;        // the photo that the target shows: neither it nor its near-duplicates are used
     // Areas that matter more, e.g. faces: x, y, radius as fractions of the target width.
     struct Focus { float x, y, r; };
     std::vector<Focus> focus;
@@ -88,6 +89,9 @@ struct TileResult {
 struct Result {
     int w = 0, h = 0;
     std::vector<TileResult> tiles;
+    // The target in a few pixels, for what tiny gaps between pieces show. Empty if there are none.
+    std::vector<uint32_t> ground;
+    int groundW = 0, groundH = 0;
     std::string error;
 };
 
@@ -147,6 +151,10 @@ private:
     std::shared_ptr<const Snapshot> current_;  // empty after changes
     std::mutex mu_;
 };
+
+// Finds the areas of photos that are new or were changed in the store of pictures, in the given order. Returns false
+// if progress stopped it.
+bool updateAreas(const Snapshot& pictures, PhotoStore& areas, const std::vector<int64_t>& ids, const Progress& progress);
 
 // Marks the main thing in a picture with 1.
 struct Subject { std::vector<uint8_t> d; int w, h; };
