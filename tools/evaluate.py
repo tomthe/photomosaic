@@ -9,7 +9,7 @@ seen from a distance:
   edge   correlation of the brightness gradients (position and direction of contrast lines), higher is better
   ms     multi-scale structural similarity of the unblurred brightness, higher is better
   f...   the first three inside the focus area
-  crop   mean visible share of the photos
+  crop   mean visible share of the photos (this and the next one don't apply to pieces, style=4 and 5)
   plain  share of the area covered by crops that show next to nothing"""
 import json, os, re, struct, subprocess, sys
 from concurrent.futures import ProcessPoolExecutor
@@ -38,7 +38,7 @@ def ms_ssim(a, b):
 def score(args):
     work, target, js, out, focus = args
     res = json.load(open(js)); files = json.load(open(work + "/files.json"))
-    im = Image.new("RGB", (W, round(W / res["aspect"])))
+    im = mosaic.canvas(res, W)
     for t in res["tiles"]: mosaic.draw(im, t, t["cands"][0], files, W, 256)
     im.save(out, quality=92)
     ref = Image.open(target).convert("RGB").resize(im.size, Image.LANCZOS)
@@ -67,6 +67,7 @@ def score(args):
 
 def run(work, targets, outdir, *opts):
     os.makedirs(outdir, exist_ok=True)
+    if "style=5" in opts: opts += "model=" + mosaic.MODEL,
     fj = os.path.join(targets, "focus.json"); focus = json.load(open(fj)) if os.path.exists(fj) else {}
     jobs, stages, total, cost = [], {}, 0, 0
     only = [o[5:] for o in opts if o.startswith("only=")]; opts = [o for o in opts if not o.startswith("only=")]
@@ -83,7 +84,7 @@ def run(work, targets, outdir, *opts):
         total += float(re.search(r"total ([\d.]+)s", log).group(1)); cost += float(re.search(r"error=([\d.]+)", log).group(1))
         jobs.append((work, path, base + ".json", base + ".jpg", fo))
     with ProcessPoolExecutor(4) as ex: rs = list(ex.map(score, jobs))
-    keys = ["dE", "ssim", "edge", "ms", "fdE", "fssim", "fedge", "crop", "plain"]
+    keys = [k for k in ("dE", "ssim", "edge", "ms", "fdE", "fssim", "fedge", "crop", "plain") if any(k in r for r in rs)]
     if os.environ.get("EACH"):
         for j, r in zip(jobs, rs): print(f"{os.path.basename(j[1]):16}", " ".join(f"{k}={r[k]:.3f}" for k in keys if k in r))
     mean = {k: np.mean([r[k] for r in rs if k in r]) for k in keys}

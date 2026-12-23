@@ -135,6 +135,7 @@ extern "C" JNIEXPORT jstring JNICALL ENGINE(generate)(JNIEnv* env, jobject, jlon
         std::lock_guard<std::mutex> lock(l.looking);
         if (l.subject.w != w || l.subject.h != hgt || !std::equal(l.target.begin(), l.target.end(), target)) {
             l.subject = l.finder->subject(target, w, hgt);
+            l.finder->rest();
             l.target.assign(target, target + pixels.size());
         }
         subject = l.subject;

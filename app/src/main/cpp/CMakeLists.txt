@@ -6,6 +6,6 @@ add_library(mosaic SHARED ${SOURCES})
 # Optimised in debug builds too, matching is unusably slow otherwise.
 target_compile_options(mosaic PRIVATE -O3 -Wall -Wextra)
 if(ANDROID_ABI STREQUAL "arm64-v8a")
-  target_compile_options(mosaic PRIVATE -march=armv8.2-a+dotprod)
+  target_compile_options(mosaic PRIVATE -march=armv8.2-a+dotprod+fp16)
 endif()
 target_link_options(mosaic PRIVATE -Wl,-z,max-page-size=16384)

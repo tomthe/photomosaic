@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Desktop helper: index a folder of photos, make a mosaic, render it. Needs numpy and Pillow.
   mosaic.py index PHOTO_DIR WORK_DIR
-  mosaic.py run WORK_DIR TARGET_IMAGE OUT.jpg [key=value ...]"""
+  mosaic.py objects WORK_DIR                                     cuts things out of the photos, only for style=5
+  mosaic.py run WORK_DIR TARGET_IMAGE OUT.jpg [key=value ...]    tiles=150, style=4, tilt=10 .., see mosaic_cli.cpp"""
 import json, math, os, struct, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
-CLI = os.environ.get("MOSAIC_CLI", os.path.join(os.path.dirname(os.path.abspath(__file__)), "build/mosaic_cli"))
+HERE = os.path.dirname(os.path.abspath(__file__))
+CLI = os.environ.get("MOSAIC_CLI", HERE + "/build/mosaic_cli")
+MODEL = HERE + "/../app/src/main/assets/objects.bin"
 
 def argb(im):
     a = np.asarray(im.convert("RGB"), dtype=np.uint32)
@@ -17,16 +20,30 @@ def load(path, size):
     im = Image.open(path); im.draft("RGB", (size, size))
     im = ImageOps.exif_transpose(im).convert("RGB"); im.thumbnail((size, size)); return im
 
+def records(files, size):
+    """The photos in the format mosaic_cli reads, never more than a few at a time."""
+    def one(i):
+        im = load(files[i], size); return struct.pack("<qii", i, *im.size) + argb(im)
+    with ThreadPoolExecutor(4) as ex:
+        for k in range(0, len(files), 16): yield from ex.map(one, range(k, min(k + 16, len(files))))
+
 def index(folder, work):
     os.makedirs(work, exist_ok=True)
     files = sorted(os.path.join(folder, f) for f in os.listdir(folder) if f.lower().endswith((".jpg", ".jpeg", ".png")))
     json.dump(files, open(work + "/files.json", "w"))
-    def rec(i):
-        im = load(files[i], 256); return struct.pack("<qii", i, *im.size) + argb(im)
-    with open(work + "/raw.bin", "wb") as f, ThreadPoolExecutor(4) as ex:
-        for r in ex.map(rec, range(len(files))): f.write(r)
     if os.path.exists(work + "/store.bin"): os.remove(work + "/store.bin")
-    subprocess.run([CLI, "index", work + "/store.bin", work + "/raw.bin"], check=True); os.remove(work + "/raw.bin")
+    feed(["index", work + "/store.bin", "/dev/stdin"], files, 256)
+    subprocess.run([CLI, "areas", work + "/store.bin", work + "/store.bin.areas"], check=True)
+
+def objects(work):
+    files = json.load(open(work + "/files.json"))
+    feed(["objects", work + "/store.bin", work + "/store.bin.objects", "/dev/stdin", MODEL], files, 640)
+
+def feed(command, files, size):
+    p = subprocess.Popen([CLI, *command], stdin=subprocess.PIPE)
+    for r in records(files, size): p.stdin.write(r)
+    p.stdin.close()
+    if p.wait(): sys.exit(p.returncode)
 
 def draw(canvas, tile, cand, files, W, size=700):
     """Same maths as the app's renderer."""
@@ -71,6 +88,7 @@ def canvas(res, W):
 def run(work, target, out, *opts):
     im = load(target, 1024); raw = out + ".raw"
     open(raw, "wb").write(struct.pack("<ii", *im.size) + argb(im))
+    if "style=5" in opts: opts += "model=" + MODEL,
     subprocess.run([CLI, "run", work + "/store.bin", raw, out + ".json", *opts], check=True); os.remove(raw)
     res = json.load(open(out + ".json")); files = json.load(open(work + "/files.json"))
     W = int(os.environ.get("WIDTH", "1600")); picture = canvas(res, W)
@@ -78,4 +96,4 @@ def run(work, target, out, *opts):
     picture.save(out, quality=92)
 
 if __name__ == "__main__":
-    {"index": index, "run": run}[sys.argv[1]](*sys.argv[2:])
+    {"index": index, "objects": objects, "run": run}[sys.argv[1]](*sys.argv[2:])
