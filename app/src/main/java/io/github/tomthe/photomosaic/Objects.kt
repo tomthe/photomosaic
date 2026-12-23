@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import androidx.work.Constraints
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
@@ -150,10 +151,13 @@ class ObjectWorker(context: Context, params: WorkerParameters) : VisibleWorker(c
     companion object {
         private val exclusive = Mutex()
 
-        /** Goes on with the search if there is something left to do. */
+        const val NAME = "objects"
+
+        /** Goes on with the search if there is something left to do. It is interrupted while the battery is low. */
         fun start(context: Context, policy: ExistingWorkPolicy = ExistingWorkPolicy.KEEP) {
             if (!Objects.wanted.value) return
-            WorkManager.getInstance(context).enqueueUniqueWork("objects", policy, OneTimeWorkRequestBuilder<ObjectWorker>().build())
+            val charged = Constraints.Builder().setRequiresBatteryNotLow(true).build()
+            WorkManager.getInstance(context).enqueueUniqueWork(NAME, policy, OneTimeWorkRequestBuilder<ObjectWorker>().setConstraints(charged).build())
         }
     }
 }

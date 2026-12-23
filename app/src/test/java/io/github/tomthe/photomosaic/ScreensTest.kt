@@ -10,6 +10,7 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.work.WorkManager
 import androidx.work.testing.WorkManagerTestInitHelper
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -45,6 +46,10 @@ class ScreensTest {
     /** Like waitUntil, but also runs what background work has posted to the main thread. */
     private fun until(millis: Long, condition: () -> Boolean) =
         rule.waitUntil(millis) { shadowOf(Looper.getMainLooper()).idle(); condition() }
+
+    /** Lets the search for objects run, which waits while the battery is low. */
+    private fun charge() = WorkManager.getInstance(rule.activity).getWorkInfosForUniqueWork(ObjectWorker.NAME).get()
+        .filter { !it.state.isFinished }.forEach { WorkManagerTestInitHelper.getTestDriver(rule.activity)!!.setAllConstraintsMet(it.id) }
 
     private fun shot(name: String) {
         repeat(5) { rule.waitForIdle(); Thread.sleep(100); shadowOf(Looper.getMainLooper()).idle() }  // images load in the background
@@ -180,6 +185,8 @@ class ScreensTest {
         rule.onNodeWithText("Objects have to be cut out", substring = true).performScrollTo()
         shot("15_objects_start")
         rule.onNodeWithText("Start").performClick()
+        rule.onNodeWithText("the battery isn't low", substring = true).assertExists()
+        charge()
         until(60_000) { vm.previewNote == "Made from the objects found so far" && !vm.previewing && Objects.search.value.done >= 30 }
         shot("16_objects_running")
         rule.onNodeWithText("Pause").performScrollTo().performClick()
@@ -193,6 +200,7 @@ class ScreensTest {
         assertEquals("The mosaic is what the preview showed", cut, vm.projects.result(vm.projects.all.value.first().id))
         shot("17_objects_home")
         rule.onNodeWithText("Continue").performClick()
+        charge()
         until(60_000) { Objects.search.value.complete }
         rule.onAllNodesWithText("Pause").assertCountEquals(0)
         rule.runOnUiThread { vm.useLatest(0) }

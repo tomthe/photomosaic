@@ -46,7 +46,7 @@ object Engine {
 
     /**
      * Cuts things out of a photo for [Style.OBJECTS] and returns how many there are, or -1 if the photo isn't in the
-     * index yet. Takes about a second, but several photos can be worked on at the same time. [b] is null if the photo
+     * index yet. This is slow, but several photos can be worked on at the same time. [b] is null if the photo
      * can't be read.
      */
     fun findObjects(context: Context, p: Photo, b: Bitmap?) =

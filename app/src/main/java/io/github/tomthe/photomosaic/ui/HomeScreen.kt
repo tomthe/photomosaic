@@ -136,9 +136,10 @@ fun ObjectsCard(vm: MainViewModel) {
                 Text(
                     when {
                         s.left > 0 -> "Cutting out more, ${duration(s.left)} left. This goes on when you leave the app."
-                        wanted -> "Cutting out objects. This goes on when you leave the app."
+                        s.running -> "Cutting out objects. This goes on when you leave the app."
+                        wanted -> "Waiting until the photos are indexed and the battery isn't low"
                         s.done > 0 -> "Paused. What was found can be used."
-                        else -> "This is needed once and may take hours for a large library. It begins with the latest photos, and you can use what was found at any time."
+                        else -> "This is needed once and may take hours for a large library, so it is best done while the phone is charging. It begins with the latest photos, and you can use what was found at any time."
                     },
                     Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
                 )
