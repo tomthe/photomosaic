@@ -42,7 +42,7 @@ import io.github.tomthe.photomosaic.Screen
 import io.github.tomthe.photomosaic.Status
 import io.github.tomthe.photomosaic.duration
 import io.github.tomthe.photomosaic.number
-import io.github.tomthe.photomosaic.tiles
+import io.github.tomthe.photomosaic.size
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -169,7 +169,7 @@ private fun ProjectCard(vm: MainViewModel, p: Project, progress: JobProgress?) {
                 when (p.status) {
                     Status.QUEUED -> "Waiting"
                     Status.RUNNING -> progress?.stage ?: "Starting"
-                    Status.DONE -> "${tiles(p.tileCount)}, ${p.settings.style.label.lowercase()}"
+                    Status.DONE -> "${p.size()}, ${p.settings.style.label.lowercase()}"
                     Status.FAILED -> p.error ?: "Failed"
                 },
                 style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis,

@@ -14,8 +14,8 @@ android {
         applicationId = "io.github.tomthe.photomosaic"
         minSdk = 29
         targetSdk = 34
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.3"
         // The engine uses the ARMv8.2 dot product instructions (every phone since about 2018).
         ndk { abiFilters += "arm64-v8a" }
         // Naming the target makes the build fail instead of packing an app without the engine.

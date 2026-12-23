@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.min
 import io.github.tomthe.photomosaic.FocusSpot
 import io.github.tomthe.photomosaic.Library
+import io.github.tomthe.photomosaic.MOST_TILT
 import io.github.tomthe.photomosaic.MainViewModel
 import io.github.tomthe.photomosaic.Objects
 import io.github.tomthe.photomosaic.Style
@@ -34,6 +35,9 @@ import kotlin.math.roundToInt
 /** The fewer tiles there are, the more a single one matters. */
 private val TILES = (1..20) + (22..40 step 2) + (45..100 step 5) + (110..300 step 10)
 private const val FEWEST_PIECES = 10
+
+/** In degrees. Whole photos stop at [MOST_TILT]. */
+private val TILTS = (0..MOST_TILT.toInt()) + listOf(30, 35, 40, 45, 60, 75, 90, 120, 150, 180)
 
 @Composable
 fun SetupScreen(vm: MainViewModel) {
@@ -150,7 +154,10 @@ private fun Settings(
             else "Left: accurate colours. Right: edges in the right place.",
         ) { vm.settings = s.copy(lines = it) }
         Setting("Recolour photos", if (s.recolor < .01f) "Off" else percent(s.recolor), s.recolor, 0f..1f, "Shifts brightness, contrast and tint towards the picture.") { vm.settings = s.copy(recolor = it) }
-        Setting("Tilt", "up to ${s.maxTilt.roundToInt()}°", s.maxTilt, 0f..25f) { vm.settings = s.copy(maxTilt = it.roundToInt().toFloat()) }
+        val tilts = if (s.style.pieces) TILTS else TILTS.filter { it <= MOST_TILT }
+        Setting("Tilt", if (s.tilt >= 180) "any direction" else "up to ${s.tilt.roundToInt()}°", tilts.indexOfFirst { it >= s.tilt }.toFloat(), 0f..tilts.lastIndex.toFloat()) {
+            vm.settings = s.copy(maxTilt = tilts[it.roundToInt()].toFloat())
+        }
         if (!s.style.pieces) Setting("Keep photos whole", percent(s.whole), s.whole, 0f..1f, "Left: photos are cut to fit better. Right: more of each photo stays visible.") { vm.settings = s.copy(whole = it) }
         Setting("Uses per photo", if (s.maxUses == 1) "once" else "up to ${s.maxUses}×", s.maxUses.toFloat(), 1f..10f, "Repeats keep their distance. Near-identical shots count as one photo.") { vm.settings = s.copy(maxUses = it.roundToInt()) }
         Setting("Prefer photos with content", percent(s.lively), s.lively, 0f..1f, "Avoids plain skies and walls.") { vm.settings = s.copy(lively = it) }

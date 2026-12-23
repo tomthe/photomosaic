@@ -35,15 +35,18 @@ class MosaicWorker(context: Context, params: WorkerParameters) : VisibleWorker(c
         if (!Library.hasFullAccess(app)) return Result.success()
         val all = Library.query(app)
         if (projects.nextQueued() != null || Library.outdated(app, Library.latest(all)).size > 20) foreground("Preparing", -1f)
+        var news = false
         val photos = try {
             // Starts again if the user asks for more or fewer photos meanwhile.
             Library.limit.mapLatest { n ->
-                Library.latest(all, n).also { photos -> Library.sync(app, photos, all) { foreground("Indexing photos", it) } }
+                Library.latest(all, n).also { photos -> Library.sync(app, photos, all) { news = true; foreground("Indexing photos", it) } }
             }.first()
         } catch (e: SecurityException) {
             Log.w("Mosaic", "Photo access withdrawn", e)
             return Result.success()  // the queue waits until access is back
         }
+        // If the search for objects is running already, it has left out photos that weren't in the index.
+        if (news) ObjectWorker.start(app, ExistingWorkPolicy.APPEND_OR_REPLACE)
         while (true) {
             val p = projects.nextQueued() ?: break
             process(p, photos)

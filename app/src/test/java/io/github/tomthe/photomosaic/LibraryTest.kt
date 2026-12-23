@@ -163,6 +163,9 @@ class LibraryTest {
     fun dataOfVersion1StillLoads() {
         val s = json.decodeFromString<MosaicSettings>("""{"style":"GRID","tiles":90,"lines":0.7,"recolor":0.2,"maxTilt":5.0,"variation":0.1,"mirror":false,"maxUses":2,"zoom":1.5,"lively":0.4,"albums":[3],"maxAgeYears":1}""")
         assertEquals(MosaicSettings(Style.GRID, 90, .7f, .2f, 5f, .1f, false, 2, .4f, .4f, setOf(3), 1), s)
+        val turned = s.copy(style = Style.OBJECTS, maxTilt = 180f)
+        assertEquals(180f, turned.engineParams()[3])
+        assertEquals("Whole photos aren't turned upside down", 25f, turned.with(Style.COLLAGE).engineParams()[3])
         val r = json.decodeFromString<MosaicResult>("""{"aspect":1.5,"tiles":[{"cx":0.5,"cy":0.33,"w":1.0,"h":0.66,"a":0.0,"poly":[],"cands":[{"id":7,"x":0.5,"y":0.5,"s":0.9,"t":0.0,"m":0,"g":1.1,"my":100.0,"dy":3.0,"db":1.0,"dr":-1.0,"e":50.0}]}]}""")
         assertEquals(22, r.tiles[0].pack().size)
         assertEquals(false, r.overlapping)

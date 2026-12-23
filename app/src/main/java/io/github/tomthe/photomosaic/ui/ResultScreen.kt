@@ -44,7 +44,7 @@ import io.github.tomthe.photomosaic.MosaicResult
 import io.github.tomthe.photomosaic.Renderer
 import io.github.tomthe.photomosaic.Status
 import io.github.tomthe.photomosaic.number
-import io.github.tomthe.photomosaic.tiles
+import io.github.tomthe.photomosaic.size
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
@@ -164,7 +164,7 @@ fun ResultScreen(vm: MainViewModel, id: String) {
 
     Scaffold(
         topBar = {
-            BackBar(tiles(project.tileCount), vm::back) {
+            BackBar(project.size(), vm::back) {
                 IconButton({ export(false, false) }, enabled = !busy && full) { Icon(Icons.Default.Save, "Save to gallery") }
                 IconButton({ export(overlay > 0, true) }, enabled = !busy && full) { Icon(Icons.Default.Share, "Share") }
                 IconButton({ menu = true }) { Icon(Icons.Default.MoreVert, "More") }
@@ -254,7 +254,7 @@ fun ResultScreen(vm: MainViewModel, id: String) {
         text = {
             Text(
                 listOfNotNull(
-                    "${tiles(project.tileCount)}, ${project.settings.style.label.lowercase()}",
+                    "${project.size()}, ${project.settings.style.label.lowercase()}",
                     mosaic?.let { "${it.width} × ${it.height} pixels" },
                     "Chosen from ${number(project.photos)} photos in ${seconds(project.matchMillis)}".takeIf { project.matchMillis > 0 },
                     "Drawn in ${seconds(project.drawMillis)}".takeIf { project.drawMillis > 0 },
@@ -276,7 +276,7 @@ private fun Swaps(renderer: Renderer, r: MosaicResult, index: Int, choose: (Int)
     val used = remember(r, index) { r.tiles.filterIndexed { i, _ -> i != index }.mapTo(HashSet()) { it.chosen.id } }
     Column {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Other photos for this tile", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+            Text(if (r.ground != null) "Other pieces for this place" else "Other photos for this tile", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
             TextButton(close) { Text("Done") }
         }
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -27,6 +27,7 @@ data class MosaicSettings(
     val tiles: Int = 150,
     val lines: Float = 0.5f,
     val recolor: Float = 0.35f,
+    /** In degrees. More than [MOST_TILT] only counts for pieces, see [tilt]. */
     val maxTilt: Float = 10f,
     val variation: Float = 0.5f,
     val mirror: Boolean = true,
@@ -39,9 +40,12 @@ data class MosaicSettings(
     /** Only photos of the last n years; 0 = any age. */
     val maxAgeYears: Int = 0,
 ) {
+    /** Pieces may be turned in any direction, whole photos would look odd. */
+    val tilt get() = if (style.pieces) maxTilt else minOf(maxTilt, MOST_TILT)
+
     /** Order matches jni.cpp. */
     fun engineParams() = floatArrayOf(
-        tiles.toFloat(), recolor, lines, maxTilt, variation, if (mirror) 1f else 0f, maxUses.toFloat(),
+        tiles.toFloat(), recolor, lines, tilt, variation, if (mirror) 1f else 0f, maxUses.toFloat(),
         style.ordinal.toFloat(), lively, whole,
     )
 
@@ -49,11 +53,15 @@ data class MosaicSettings(
     fun with(new: Style) = copy(style = new, tiles = if (tiles == style.count) new.count else tiles)
 }
 
+/** The most that rectangular photos are tilted, in degrees. */
+const val MOST_TILT = 25f
+
 /** Important area; position and radius are fractions of the picture width. */
 @Serializable
 data class FocusSpot(val x: Float, val y: Float, val r: Float)
 
-fun tiles(count: Int) = if (count == 1) "1 tile" else "$count tiles"
+/** Such as "80 tiles". */
+fun Project.size() = (if (settings.style.pieces) "piece" else "tile").let { if (tileCount == 1) "1 $it" else "$tileCount ${it}s" }
 fun number(n: Int): String = String.format(Locale.getDefault(), "%,d", n)
 fun duration(millis: Long): String {
     val minutes = (millis / 60_000f).roundToInt()
